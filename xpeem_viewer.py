@@ -3,6 +3,8 @@ import os
 import numpy as np
 import h5py
 import time
+import json
+import re
 from pathlib import Path
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,6 +27,11 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QTextBrowser,
+    QLineEdit,
+    QScrollArea,
+    QSplitter,
+    QFrame,
+    QSizePolicy,
 )
 
 from PySide6.QtCore import Qt, QPoint, QRect, QSize, QSettings
@@ -41,7 +48,130 @@ from PIL import Image
 import numpy as np
 
 
-__version__ = "0.1.1"
+__version__ = "0.1.2-dev"
+
+
+AXIS_KINDS = (
+    ("unknown", "Unknown / not confirmed"),
+    ("stv", "Start voltage (V)"),
+    ("kinetic_energy", "Electron kinetic energy (eV)"),
+    ("photon_energy", "Photon energy (eV)"),
+    ("frame", "Frame number"),
+)
+AXIS_LABELS = dict(AXIS_KINDS)
+AXIS_UNITS = {"unknown": "", "stv": "V", "kinetic_energy": "eV",
+              "photon_energy": "eV", "frame": ""}
+
+
+def _axis_text(value):
+    """Decode NeXus string attributes safely (bytes, scalars and arrays)."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace").strip("\x00 ")
+    if isinstance(value, np.ndarray):
+        return _axis_text(value.item()) if value.size == 1 else ", ".join(
+            _axis_text(v) for v in value.reshape(-1))
+    return str(value).strip()
+
+
+def inspect_scan_axis_metadata(h5file, axis_path, image_path):
+    """Read axis meaning *suggestions*, never invent a verified physical scale.
+
+    This is also used for older viewer HDF5 files, where 'energy' or
+    'axis_is_energy' by themselves are not sufficient proof of photon energy.
+    """
+    result = {
+        "axis_path": axis_path, "image_path": image_path,
+        "source_axis_path": axis_path, "source_image_path": image_path,
+        "alias": "", "long_name": "", "original_units": "",
+        "suggested_type": "unknown", "saved_type": "unknown",
+        "saved_verified": False, "is_generated_frame": False,
+    }
+    # h5py traversal supplies relative paths without '/', while its Dataset.name
+    # is absolute. Normalize to the actual exact source paths.
+    obj = h5file.get(axis_path) if axis_path else None
+    img_obj = h5file.get(image_path) if image_path else None
+    if img_obj is not None:
+        result["image_path"] = img_obj.name
+        result["source_image_path"] = img_obj.name
+    if obj is None or not isinstance(obj, h5py.Dataset):
+        result.update(suggested_type="frame", is_generated_frame=True)
+        return result
+    result["axis_path"] = obj.name
+    result["source_axis_path"] = obj.name
+    for name in ("alias", "long_name", "units"):
+        out_key = "original_units" if name == "units" else name
+        result[out_key] = _axis_text(obj.attrs.get(name, ""))
+
+    saved = h5file.get("/entry1/xpeem")
+    if saved is not None and saved.get("data") is not None:
+        s_type = _axis_text(saved.attrs.get("axis_type", "unknown"))
+        if s_type in AXIS_LABELS:
+            result["saved_type"] = s_type
+        result["saved_verified"] = (
+            bool(saved.attrs.get("axis_verified", False))
+            and result["saved_type"] != "unknown"
+        )
+        result["source_axis_path"] = _axis_text(
+            saved.attrs.get("axis_source_path", axis_path)) or axis_path
+        result["source_image_path"] = _axis_text(
+            saved.attrs.get("image_source_path", image_path)) or image_path
+        result["alias"] = _axis_text(saved.attrs.get("axis_original_alias", result["alias"]))
+        result["long_name"] = _axis_text(saved.attrs.get("axis_original_long_name", result["long_name"]))
+        result["original_units"] = _axis_text(
+            saved.attrs.get("axis_original_units", result["original_units"]))
+
+    alias = result["alias"].lower().strip()
+    long_name = result["long_name"].lower().strip()
+    path_low = result["axis_path"].lower()
+    identifying = " ".join((alias, long_name, path_low))
+    if result["saved_type"] != "unknown":
+        guess = result["saved_type"]
+    elif alias == "stv" or "startvoltage" in identifying or "start voltage" in identifying:
+        guess = "stv"
+    elif any(token in identifying for token in (
+        "kinetic_energy", "kineticenergy", "kinetic energy", "electronkinetic")):
+        guess = "kinetic_energy"
+    elif (alias in {"hv", "photon_energy", "photonenergy"}
+          or "photon_energy" in identifying or "photonenergy" in identifying
+          or path_low.endswith("/energy") or path_low.endswith("/energy_axis")):
+        guess = "photon_energy"
+    elif path_low.endswith("/frame"):
+        guess = "frame"
+    else:
+        guess = "unknown"
+    result["suggested_type"] = guess
+    return result
+
+
+def write_two_column_spectrum(path, axis, spectrum, metadata=None, include_metadata=True):
+    """Write *unchanged* plotted x/y values as two whitespace-separated columns.
+
+    17 significant digits round-trip a float64 axis and spectrum. Metadata are
+    comment-only, so ``np.loadtxt(path, comments='#')`` reads exactly N by 2.
+    """
+    x = np.asarray(axis)
+    y = np.asarray(spectrum)
+    if x.ndim != 1 or y.ndim != 1 or not x.size or x.size != y.size:
+        raise ValueError("Export requires two nonempty 1-D arrays of the same length.")
+    if not np.issubdtype(x.dtype, np.number) or not np.issubdtype(y.dtype, np.number):
+        raise ValueError("Spectrum columns must be numeric.")
+
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        if include_metadata:
+            handle.write("# XPEEM Viewer spectrum export\n")
+            for key, value in (metadata or {}).items():
+                if value is None or (isinstance(value, str) and not value):
+                    continue
+                if isinstance(value, (list, tuple, np.ndarray, dict)):
+                    value = json.dumps(np.asarray(value).tolist() if isinstance(value, np.ndarray)
+                                       else value, ensure_ascii=False)
+                clean = " ".join(str(value).splitlines()).strip()
+                handle.write(f"# {key}: {clean}\n")
+        np.savetxt(handle, np.column_stack((x, y)), fmt="%.17g", delimiter=" ")
+
+
 
 
 class HDF5Viewer(QMainWindow):
@@ -56,18 +186,51 @@ class HDF5Viewer(QMainWindow):
 
         self.central_widget = QWidget()
         self.setCentralWidget(self.central_widget)
-        self.layout = QVBoxLayout(self.central_widget)
+        self.layout = QHBoxLayout(self.central_widget)
+        self.layout.setContentsMargins(5, 5, 5, 5)
+        self.layout.setSpacing(0)
 
-        # --- Top metadata label ---
+        # Resizable two-column workspace.  The left panel scrolls independently;
+        # the image and spectra remain large and visible on the right.
+        self.main_splitter = QSplitter(Qt.Horizontal, self.central_widget)
+        self.main_splitter.setChildrenCollapsible(False)
+        self.layout.addWidget(self.main_splitter)
+
+        self.controls_scroll = QScrollArea()
+        self.controls_scroll.setObjectName("XPEEMControlsScroll")
+        self.controls_scroll.setFrameShape(QFrame.NoFrame)
+        self.controls_scroll.setWidgetResizable(True)
+        self.controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.controls_scroll.setMinimumWidth(380)
+        self.controls_panel = QWidget()
+        self.controls_panel.setObjectName("XPEEMControlsPanel")
+        self.controls_column = QVBoxLayout(self.controls_panel)
+        self.controls_column.setContentsMargins(7, 5, 10, 7)
+        self.controls_column.setSpacing(7)
+        self.controls_scroll.setWidget(self.controls_panel)
+        self.main_splitter.addWidget(self.controls_scroll)
+
+        self.plot_panel = QWidget()
+        self.plot_panel.setMinimumWidth(550)
+        self.plot_column = QVBoxLayout(self.plot_panel)
+        self.plot_column.setContentsMargins(6, 4, 6, 4)
+        self.plot_column.setSpacing(5)
+        self.main_splitter.addWidget(self.plot_panel)
+        self.main_splitter.setStretchFactor(0, 0)
+        self.main_splitter.setStretchFactor(1, 1)
+
+        # Source and processing messages appear inside the scrollable left column.
         self.metadata_label = QLabel("No file loaded")
+        self.metadata_label.setWordWrap(True)
+        self.metadata_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.metadata_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.image_label = QLabel(self)
-        self.layout.addWidget(self.metadata_label)
+        self.controls_column.addWidget(self.metadata_label)
 
-        # --- Grouped controls ---
-        # Buttons are grouped by task so the workflow is easier to understand.
-        # Only the layout has changed; the existing callbacks and button objects
-        # are kept unchanged.
-        self.controls_layout = QGridLayout()
+        # Keep the existing button definitions and callbacks, changing only
+        # their container and order to match the requested interface.
+        self.controls_layout = QVBoxLayout()
+        self.controls_layout.setSpacing(8)
 
         # 1. File / export
         self.file_group = QGroupBox("File && Export")
@@ -101,6 +264,11 @@ class HDF5Viewer(QMainWindow):
         self.save_processed_button.clicked.connect(self.save_processed_stack_hdf5)
         self.save_processed_button.setEnabled(False)
         file_layout.addWidget(self.save_processed_button, 2, 1)
+
+        self.axis_button = QPushButton("Identify / Edit Scan Axis")
+        self.axis_button.clicked.connect(self.edit_scan_axis)
+        self.axis_button.setEnabled(False)
+        file_layout.addWidget(self.axis_button, 3, 0, 1, 2)
 
         # 2. Image preparation / registration
         self.image_group = QGroupBox("Image Processing && Registration")
@@ -136,7 +304,7 @@ class HDF5Viewer(QMainWindow):
         self.i0_button.clicked.connect(self.start_i0_normalization)
         spectroscopy_layout.addWidget(self.i0_button, 1, 0, 1, 2)
 
-        self.save_spectrum_button = QPushButton("Save Current Spectrum")
+        self.save_spectrum_button = QPushButton("Export Plotted Spectrum")
         self.save_spectrum_button.clicked.connect(self.save_roi_spectrum)
         spectroscopy_layout.addWidget(self.save_spectrum_button, 2, 0, 1, 2)
 
@@ -165,73 +333,72 @@ class HDF5Viewer(QMainWindow):
         application_layout.addWidget(self.exit_button)
         application_layout.addStretch()
 
-        # Two rows of clearly separated functional groups.
-        self.controls_layout.addWidget(self.file_group, 0, 0)
-        self.controls_layout.addWidget(self.image_group, 0, 1)
-        self.controls_layout.addWidget(self.spectroscopy_group, 0, 2)
-        self.controls_layout.addWidget(self.xmcd_group, 1, 0)
-        self.controls_layout.addWidget(self.application_group, 1, 2)
-        self.controls_layout.setColumnStretch(0, 1)
-        self.controls_layout.setColumnStretch(1, 1)
-        self.controls_layout.setColumnStretch(2, 1)
+        # Scrollable left control column, in the order shown in the sketch.
+        self.controls_layout.addWidget(self.file_group)
+        self.controls_layout.addWidget(self.xmcd_group)
+        self.controls_layout.addWidget(self.image_group)
+        self.controls_layout.addWidget(self.spectroscopy_group)
+        self.controls_layout.addWidget(self.application_group)
+        self.controls_column.addLayout(self.controls_layout)
+        self.controls_column.addStretch(1)
 
-        self.layout.addLayout(self.controls_layout)
-
-        # File label (show current loaded file)
+        # File identification remains visible as part of the left column.
         self.file_label = QLabel("File: None")
-        self.layout.addWidget(self.file_label)
+        self.file_label.setWordWrap(True)
+        self.file_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.file_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.controls_column.insertWidget(1, self.file_label)
+        self.axis_status_label = QLabel("Scan axis: no file loaded")
+        self.axis_status_label.setWordWrap(True)
+        self.axis_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.controls_column.insertWidget(2, self.axis_status_label)
 
-        # Keep existing spectra when plotting another ROI/mean/I0 spectrum.
+        # The right-hand plot area is not in the scroll view.
         self.add_plot_checkbox = QCheckBox("Add Plot (keep existing spectra)")
         self.add_plot_checkbox.setChecked(False)
         self.add_plot_checkbox.setToolTip(
             "Checked: add the next spectrum to the existing plot. "
             "Unchecked: clear the spectrum panel before plotting."
         )
-        self.layout.addWidget(self.add_plot_checkbox)
+        plot_header = QHBoxLayout()
+        plot_header.addWidget(self.add_plot_checkbox)
+        plot_header.addStretch(1)
+        self.save_spectrum_figure_button = QPushButton("Save spectrum figure")
+        self.save_spectrum_figure_button.setToolTip(
+            "Save the lower spectrum plot as PNG/PDF/SVG. "
+            "The upper image plot is saved using its Matplotlib toolbar.")
+        self.save_spectrum_figure_button.clicked.connect(self.save_spectrum_figure)
+        plot_header.addWidget(self.save_spectrum_figure_button)
+        # Put the plot controls immediately above the spectrum canvas,
+        # rather than above the XPEEM image.
 
-        # --- Main plotting canvas ---
-        # Main plotting area: give the image more room than the spectrum/plot.
-        # constrained_layout prevents labels/titles from squeezing either panel.
-        self.canvas = FigureCanvas(
-            Figure(figsize=(12, 6), constrained_layout=True)
-        )
-        grid = self.canvas.figure.add_gridspec(
-            1, 2, width_ratios=[3, 2], wspace=0.12
-        )
-        self.ax_image = self.canvas.figure.add_subplot(grid[0, 0])
-        self.ax_spectrum = self.canvas.figure.add_subplot(grid[0, 1])
-
-        # Standard Matplotlib toolbar: Home, Back/Forward, Pan, Zoom and Save.
-        # The Zoom tool works directly on the XPEEM image panel.
+        # Distinct canvases permit navigation controls between image and spectra,
+        # matching the sketch and avoiding a side-by-side squeeze.
+        self.canvas = FigureCanvas(Figure(figsize=(9, 5), constrained_layout=True))
+        self.ax_image = self.canvas.figure.add_subplot(111)
+        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.canvas.setMinimumHeight(210)
         self.nav_toolbar = NavigationToolbar(self.canvas, self)
-        self.layout.addWidget(self.nav_toolbar)
-        self.layout.addWidget(self.canvas, stretch=5)
+        self.plot_column.addWidget(self.nav_toolbar)
+        self.plot_column.addWidget(self.canvas, stretch=3)
 
-        self.spectrum_canvas = self.canvas  # reuse the same canvas
+        self.spectrum_canvas = FigureCanvas(
+            Figure(figsize=(9, 3.2), constrained_layout=True)
+        )
+        self.ax_spectrum = self.spectrum_canvas.figure.add_subplot(111)
+        self.spectrum_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.spectrum_canvas.setMinimumHeight(160)
 
-        # --- Sliders for energy, x, y slices ---
+        # Only the frame/scan-axis slider is needed for routine XPEEM viewing.
+        # The former X/Y cross-section sliders have been removed from the GUI.
         self.slider_layout = QGridLayout()
-
         self.energy_slider = QSlider(Qt.Horizontal)
         self.energy_slider.setMinimum(0)
         self.energy_slider.valueChanged.connect(self.update_image)
         self.slider_layout.addWidget(QLabel("Slice:"), 0, 0)
         self.slider_layout.addWidget(self.energy_slider, 0, 1)
+        self.plot_column.addLayout(self.slider_layout)
 
-        self.x_slider = QSlider(Qt.Horizontal)
-        self.x_slider.setMinimum(0)
-        self.x_slider.valueChanged.connect(self.update_x_slice)
-        self.slider_layout.addWidget(QLabel("X (vertical) cross-section:"), 1, 0)
-        self.slider_layout.addWidget(self.x_slider, 1, 1)
-
-        self.y_slider = QSlider(Qt.Horizontal)
-        self.y_slider.setMinimum(0)
-        self.y_slider.valueChanged.connect(self.update_y_slice)
-        self.slider_layout.addWidget(QLabel("Y (horizontal) cross-section:"), 2, 0)
-        self.slider_layout.addWidget(self.y_slider, 2, 1)
-
-        self.layout.addLayout(self.slider_layout)
         display = QHBoxLayout()
         self.brightness_slider = QSlider(Qt.Horizontal)
         self.brightness_slider.setRange(-100, 100)
@@ -253,7 +420,14 @@ class HDF5Viewer(QMainWindow):
         display.addWidget(reset)
         self.display_auto.toggled.connect(self._display_mode_changed)
         self.display_lock.toggled.connect(self._display_mode_changed)
-        self.layout.addLayout(display)
+        self.plot_column.addLayout(display)
+        self.plot_column.addLayout(plot_header)
+        self.plot_column.addWidget(self.spectrum_canvas, stretch=2)
+
+        # Use the divider to adjust the control/plot ratio interactively.
+        # Avoid storing this in QSettings until the user validates the layout.
+        self.main_splitter.setSizes([460, 1040])
+        self.workspace_layout_version = "controls-left/image-above-spectrum"
 
         # --- Other initializations ---
         self.crop_mode = False
@@ -273,7 +447,14 @@ class HDF5Viewer(QMainWindow):
         self.aligned_cl_cr_stack = None
         self.cl_cr_shift = None
         self.energy = None
-        self.axis_is_energy = False
+        self.axis_is_energy = False  # Legacy flag; new code uses explicit axis_type.
+        self.axis_type = "unknown"
+        self.axis_units = ""
+        self.axis_verified = False
+        self.axis_values_original = None
+        self.axis_hdf5_path = ""
+        self.image_hdf5_path = ""
+        self.axis_metadata = {}
         self.slice_type = "energy"
         self.roi_selector = None
         self.polygon_vertices = []
@@ -281,10 +462,19 @@ class HDF5Viewer(QMainWindow):
         self.polygon_patch = None
         self.polygon_cid = None
         self.polygon_mode = None
+        self.pending_polygon_color = None
+        self.saved_roi_overlays = []
+        self.saved_roi_artists = []
         self.i0_spectrum = None
         self.i0_vertices = None
         self.i0_normalization_mode = None
         self.current_color_index = 0
+        # Every plotted spectrum retains its own original numeric values and
+        # data/ROI provenance. This prevents exporting the wrong Add Plot trace.
+        self.spectrum_records = []
+        self.current_spectrum_record = None
+        self.processing_history = []
+        self.spectrum_export_fields = {}
         self.color_cycle = [
             "red",
             "blue",
@@ -303,8 +493,9 @@ class HDF5Viewer(QMainWindow):
             if ds.ndim != 3 or not np.issubdtype(ds.dtype, np.number):
                 raise ValueError("Invalid XPEEM image stack.")
             data = ds[()]
-            axis_name = "frame" if "frame" in group else "energy"
-            if axis_name in group:
+            axis_name = next((name for name in ("scan_axis", "frame", "energy")
+                              if name in group), None)
+            if axis_name is not None:
                 axis = np.asarray(group[axis_name][()]).reshape(-1)
                 if axis.size != data.shape[0]:
                     raise ValueError("Saved XPEEM axis length does not match the stack.")
@@ -312,7 +503,7 @@ class HDF5Viewer(QMainWindow):
             else:
                 axis = np.arange(data.shape[0], dtype=float)
                 is_energy = False
-            return data, axis, ds.name, group[axis_name].name if axis_name in group else "Frame number", is_energy
+            return data, axis, ds.name, group[axis_name].name if axis_name is not None else "Frame number", is_energy
         datasets = []
         def visitor(name, obj):
             if isinstance(obj, h5py.Dataset):
@@ -343,8 +534,9 @@ class HDF5Viewer(QMainWindow):
             found = '\n'.join(f"  {p}: shape={d.shape}" for p, d in datasets if d.ndim >= 2)
             raise ValueError("No plausible 3-D image stack was found.\nDatasets inspected:\n" + found[:5000])
 
-        # Search globally for 1-D numeric axes whose length matches a stack dimension.
-        axis_words = ('energy', 'actuator_1_1', 'photon', 'energy_axis')
+        # Match scan-coordinate candidates, but do not infer their physical meaning
+        # from their dataset names. 'actuator_1_1' often carries STV, not hν.
+        axis_words = ('energy', 'actuator_1_1', 'photon', 'stv', 'kinetic')
         for c in candidates:
             _, data_path, ds, _, _ = c
             best_axis = None
@@ -358,16 +550,16 @@ class HDF5Viewer(QMainWindow):
                         continue
                     alow = axis_path.lower()
                     ascore = 0
-                    # Only accept a 1-D channel as an energy axis when its
-                    # name explicitly identifies it as energy. This prevents
-                    # machine-current channels (~500 mA), timestamps, etc. from
-                    # being displayed as photon energy merely because their
-                    # length matches the number of frames.
-                    is_energy_axis = any(w in alow for w in axis_words)
-                    if not is_energy_axis:
+                    # Do not accept unrelated sensors/timestamps simply because
+                    # they have the right length; a recognized scan-coordinate
+                    # path or explicit axis/primary attribute is required.
+                    if not (any(w in alow for w in axis_words) or
+                            bool(axis_ds.attrs.get("primary", 0)) or
+                            bool(axis_ds.attrs.get("axis", 0))):
                         continue
-
                     ascore += 10
+                    if bool(axis_ds.attrs.get("primary", 0)):
+                        ascore += 3
                     # Prefer an energy axis in the same parent/group as image data.
                     if axis_path.rsplit('/', 1)[0] == data_path.rsplit('/', 1)[0]:
                         ascore += 5
@@ -405,9 +597,9 @@ class HDF5Viewer(QMainWindow):
             energy = np.asarray(h5file[axis_path][()]).squeeze()
             if axis_dim != 0:
                 data = np.moveaxis(data, axis_dim, 0)
-            axis_is_energy = True
+            axis_is_energy = False  # Explicit axis semantics require confirmation.
         else:
-            # Without an identified energy axis, assume the smallest dimension is stack index.
+            # Without an identified scan axis, use ordinal frame index.
             axis_dim = int(np.argmin(data.shape))
             if axis_dim != 0:
                 data = np.moveaxis(data, axis_dim, 0)
@@ -499,6 +691,22 @@ class HDF5Viewer(QMainWindow):
         <p>A subpixel upsample value of <b>20</b> is a reasonable default. Always inspect the
         shift curves and the corrected stack before accepting the result.</p>
 
+        <h2>Scan-axis identification (XPS and NEXAFS)</h2>
+        <p>When opening a raw NeXus/HDF5 stack with a scan coordinate, the
+        <b>Identify Scan Axis</b> dialog shows the source axis path, alias,
+        long name and units. It suggests STV, electron kinetic energy, photon
+        energy or frame number only when the metadata supports that suggestion.
+        The operator must explicitly click <b>Confirm axis</b>; alternatively,
+        <b>Keep unverified</b> labels spectra as an unverified scan coordinate.</p>
+        <p>The <b>Identify / Edit Scan Axis</b> button lets you correct this
+        interpretation later without modifying numerical values. Saved processed
+        HDF5 stacks preserve the verified axis type, units, and original path;
+        those values are restored on loading.</p>
+        <p><b>Important:</b> STV in volts must not be relabeled as photon energy,
+        kinetic energy or binding energy without the necessary instrument
+        metadata and calibration. This viewer does not perform any automatic
+        STV-to-binding-energy conversion.</p>
+
         <h2>3. Normalization</h2>
         <p><b>Normalize by TIFF</b> divides every image in the loaded stack by the selected
         TIFF normalization image. Use a normalization TIFF derived from the appropriate
@@ -512,8 +720,18 @@ class HDF5Viewer(QMainWindow):
         <p>Click <b>Select Polygon ROI Spectrum</b>. Left-click successive points around the material/region of interest and <b>double-click the final point</b> to close the polygon.
         The GUI averages all pixels inside the polygon through the complete stack and plots the resulting spectrum. Click <b>Select Polygon ROI Spectrum</b> again to leave ROI mode and remove the polygon; the plotted spectrum remains.</p>
         <p><b>Circular-Area Mean Spectrum</b> averages the central circular image area
-        (972 pixel diameter). <b>Save Current Spectrum</b> saves the currently calculated
-        ROI or circular-area spectrum.</p>
+        (972 pixel diameter). <b>Export Plotted Spectrum</b> opens a dialog to
+        choose any currently plotted ROI, I₀ or circular-area spectrum (including
+        earlier traces retained by Add Plot). Enter a region name and, optionally,
+        the measurement, photon energy, lateral device bias, specimen bias and
+        illumination conditions. Leave values blank if not known.</p>
+        <p>Exports are <b>two whitespace-separated numeric columns</b> using the
+        original plotted values, with optional #-comment metadata recording the
+        source dataset, confirmed axis meaning, ROI pixel count and polygon
+        vertices/geometry, and processing carried out in this session. Uncheck
+        the metadata checkbox for a minimal two-column file. A file can be read
+        with <code>np.loadtxt(filename, comments='#')</code>. Experimental
+        conditions entered manually are not instrument-verified.</p>
 
         <h2>5. I₀ normalization for NEXAFS</h2>
         <p>Use <b>I₀ Normalize Stack</b> when the image contains a clean reference/background
@@ -580,7 +798,13 @@ class HDF5Viewer(QMainWindow):
         self.xmcd_image = None
         self.aligned_cl_cr_stack = None
         self.cl_cr_shift = None
+        self.processing_history = []
+        self.spectrum_export_fields = {}
+        self.current_spectrum_record = None
+        # Existing plot artists may remain when Add Plot is checked; their
+        # associated spectrum records retain the provenance of the old source.
         self._clear_polygon_roi()
+        self._clear_saved_roi_overlays()
 
     def load_tiff(self):
         """Load a single TIFF image or a multi-page TIFF stack."""
@@ -641,26 +865,24 @@ class HDF5Viewer(QMainWindow):
                 self.roi_selector = None
             self.roi_button.setChecked(False)
 
-            n, ny, nx = self.data.shape
-            sliders = (self.energy_slider, self.x_slider, self.y_slider)
-            for slider in sliders:
-                slider.blockSignals(True)
+            n = self.data.shape[0]
+            self.energy_slider.blockSignals(True)
             try:
                 self.energy_slider.setRange(0, n - 1)
                 self.energy_slider.setValue(0)
-                self.x_slider.setRange(0, ny - 1)
-                self.x_slider.setValue(ny // 2)
-                self.y_slider.setRange(0, nx - 1)
-                self.y_slider.setValue(nx // 2)
             finally:
-                for slider in sliders:
-                    slider.blockSignals(False)
+                self.energy_slider.blockSignals(False)
             self.save_tiff_button.setEnabled(True)
             self.sum_stack_button.setEnabled(True)
             self.save_axis_button.setEnabled(True)
             self.save_processed_button.setEnabled(True)
             self.drift_button.setEnabled(n > 1)
 
+            self._set_axis_context({
+                "axis_path": "TIFF frame index", "source_axis_path": "TIFF frame index",
+                "source_image_path": "TIFF image frames", "suggested_type": "frame",
+                "is_generated_frame": True,
+            }, "frame", True)
             self.metadata_label.setText(
                 f"Loaded TIFF: {os.path.basename(file_path)}\n"
                 f"Shape: {self.data.shape}\n"
@@ -674,94 +896,212 @@ class HDF5Viewer(QMainWindow):
                 f"Could not load the TIFF image/stack:\n{exc}"
             )
 
+    def _axis_label(self):
+        if not self.axis_verified:
+            return "Scan coordinate (unverified)"
+        return AXIS_LABELS.get(self.axis_type, "Scan coordinate (unverified)")
+
+    def _axis_status(self):
+        if self.axis_type == "frame" and self.axis_verified:
+            return "Scan axis: Frame number"
+        state = "verified" if self.axis_verified else "UNVERIFIED"
+        return (f"Scan axis: {self._axis_label()} [{state}] | "
+                f"Original source: {self.axis_hdf5_path}")
+
+    def _set_axis_context(self, axis_info, axis_type, verified):
+        self.axis_metadata = dict(axis_info)
+        self.axis_type = axis_type if axis_type in AXIS_LABELS and verified else "unknown"
+        self.axis_verified = bool(verified and self.axis_type != "unknown")
+        self.axis_units = AXIS_UNITS[self.axis_type] if self.axis_verified else ""
+        self.axis_hdf5_path = axis_info.get("source_axis_path", "")
+        self.image_hdf5_path = axis_info.get("source_image_path", "")
+        self.axis_values_original = None if self.energy is None else np.asarray(self.energy).copy()
+        self.axis_is_energy = self.axis_verified and self.axis_type in (
+            "photon_energy", "kinetic_energy")
+        self.axis_status_label.setText(self._axis_status())
+        self.axis_button.setEnabled(self.data is not None)
+
+    def _ask_scan_axis(self, axis_info, values, initial_type=None, edit=False):
+        """Return (axis_type, verified), or None if the user cancels."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Identify Scan Axis" if not edit else "Edit Scan Axis")
+        layout = QVBoxLayout(dialog)
+        note = QLabel(
+            "Identify the actual scan coordinate. Values are preserved exactly: "
+            "no STV-to-binding-energy conversion or shift is applied."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        form = QFormLayout()
+        for title, value in (
+            ("Axis dataset", axis_info.get("axis_path", "unknown")),
+            ("Original source axis", axis_info.get("source_axis_path", "unknown")),
+            ("HDF5 alias", axis_info.get("alias", "") or "not present"),
+            ("HDF5 long name", axis_info.get("long_name", "") or "not present"),
+            ("HDF5 units", axis_info.get("original_units", "") or "not present"),
+        ):
+            value_label = QLabel(str(value))
+            value_label.setWordWrap(True)
+            value_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            form.addRow(title + ":", value_label)
+        if values is not None and len(values):
+            form.addRow("Axis range:", QLabel(
+                f"{np.asarray(values)[0]:.6g} to {np.asarray(values)[-1]:.6g} "
+                f"({len(values)} frames)"))
+        combo = QComboBox(dialog)
+        for key, name in AXIS_KINDS:
+            combo.addItem(name, key)
+        proposed = initial_type if initial_type in AXIS_LABELS else axis_info.get(
+            "suggested_type", "unknown")
+        index = combo.findData(proposed)
+        combo.setCurrentIndex(max(0, index))
+        form.addRow("Physical axis:", combo)
+        layout.addLayout(form)
+        caution = QLabel(
+            "Suggested choice is based on metadata only. It is not confirmed "
+            "until you select 'Confirm axis'. Choose 'Keep unverified' "
+            "if you cannot establish the meaning."
+        )
+        caution.setWordWrap(True)
+        layout.addWidget(caution)
+        buttons = QDialogButtonBox(dialog)
+        confirm_button = buttons.addButton("Confirm axis", QDialogButtonBox.AcceptRole)
+        unknown_button = buttons.addButton("Keep unverified", QDialogButtonBox.ActionRole)
+        cancel_button = buttons.addButton("Cancel", QDialogButtonBox.RejectRole)
+        layout.addWidget(buttons)
+        dialog.choice = None
+
+        def choose(button):
+            if button is confirm_button:
+                chosen = combo.currentData()
+                if chosen == "unknown":
+                    QMessageBox.information(dialog, "Axis not specified",
+                                            "Choose a physical axis or click Keep unverified.")
+                    return
+                dialog.choice = chosen, True
+                dialog.accept()
+            elif button is unknown_button:
+                dialog.choice = "unknown", False
+                dialog.accept()
+            elif button is cancel_button:
+                dialog.reject()
+        buttons.clicked.connect(choose)
+        return dialog.choice if dialog.exec() == QDialog.Accepted else None
+
+    def edit_scan_axis(self):
+        """Allow correction of the operator's interpretation without editing data."""
+        if self.data is None or self.energy is None:
+            return
+        context = self.axis_metadata or {"axis_path": self.axis_hdf5_path,
+                                         "source_axis_path": self.axis_hdf5_path}
+        choice = self._ask_scan_axis(context, self.energy, self.axis_type, edit=True)
+        if choice is None:
+            return
+        self._set_axis_context(context, *choice)
+        # Operator changed the interpretation of the current dataset, not its values.
+        for record in getattr(self, "spectrum_records", []):
+            if (record["source_file_fullpath"] == (getattr(self, "filename", "") or "")
+                    and record["source_image_dataset"] == self.image_hdf5_path):
+                record["axis_type"] = self.axis_type
+                record["axis_units"] = self.axis_units
+                record["axis_verified"] = self.axis_verified
+                record["axis_path"] = self.axis_metadata.get("axis_path", "unknown")
+                record["axis_source_path"] = self.axis_hdf5_path
+        self._refresh_axis_labels()
+        self.metadata_label.setText(self._axis_status())
+
+    def _refresh_axis_labels(self):
+        """Relabel existing traces in place without recalculating the spectra."""
+        if self.data is None:
+            return
+        title = self.ax_spectrum.get_title()
+        is_scan_spectrum = (title.startswith("Spectrum from ROI") or
+                            title.startswith("I₀ Spectrum") or
+                            title.startswith("Mean Spectrum"))
+        if self.ax_spectrum.lines and is_scan_spectrum:
+            self.ax_spectrum.set_xlabel(self._axis_label())
+        self.spectrum_canvas.draw_idle()
+        if self.slice_type == "energy":
+            self.update_image()
+        else:
+            self.canvas.draw_idle()
+
     def load_file(self):
-        self.current_spectrum = None
-
+        """Load images and require an explicit interpretation of scan coordinates."""
         start_dir = self.last_directory if hasattr(self, "last_directory") else "."
-
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Open HDF5 File", start_dir, "HDF5 Files (*.h5 *.hdf5 *.nxs)"
         )
-
         if not file_path:
             return
 
-        self.filename = file_path
-        self.file_label.setText(f"File: {os.path.basename(file_path)}")
-        self.last_directory = os.path.dirname(self.filename)
-        self.settings.setValue("last_directory", self.last_directory)
-
-        self.save_axis_button.setEnabled(True)
-        self.save_tiff_button.setEnabled(True)
-        self.sum_stack_button.setEnabled(True)
-        self.save_processed_button.setEnabled(True)
-
         try:
-            with h5py.File(self.filename, "r") as f:
-                self.data, self.energy, dataset_path, energy_path, self.axis_is_energy = self._discover_hdf5_stack(f)
-                file_format = f"Discovered HDF5/NX stack: {dataset_path}"
-
-                self.data = np.asarray(self.data)
-
-                if self.data.ndim != 3:
+            with h5py.File(file_path, "r") as f:
+                data, values, dataset_path, axis_path, _legacy_energy = self._discover_hdf5_stack(f)
+                data = np.asarray(data)
+                values = np.asarray(values).reshape(-1)
+                if data.ndim != 3:
+                    raise ValueError(f"Expected a 3D stack (frames, y, x), found {data.shape}.")
+                if values.size != data.shape[0]:
                     raise ValueError(
-                        f"Expected a 3D stack (energy, y, x), found {self.data.shape}."
-                    )
+                        f"Scan axis has {values.size} points but stack has {data.shape[0]} frames.")
+                axis_info = inspect_scan_axis_metadata(f, axis_path, dataset_path)
+                axis_path = axis_info["axis_path"]
+                dataset_path = axis_info["image_path"]
 
-                self.energy = np.asarray(self.energy).reshape(-1)
-                if self.energy.size != self.data.shape[0]:
-                    raise ValueError(
-                        f"Energy axis has {self.energy.size} points but the stack "
-                        f"contains {self.data.shape[0]} images."
-                    )
+            # A saved *verified* axis can be restored without asking again.
+            if axis_info["saved_verified"]:
+                choice = (axis_info["saved_type"], True)
+            elif axis_info["is_generated_frame"]:
+                # No coordinate dataset: use the ordinal frame number only.
+                choice = ("frame", True)
+            else:
+                choice = self._ask_scan_axis(axis_info, values)
+                if choice is None:
+                    return  # Do not replace the previous stack when cancelled.
 
-            # Keep the complete XPEEM detector image.
-            # No automatic circular field-of-view mask is applied on loading.
-
+            self.data = data
+            self.energy = values  # Legacy numeric name, physical meaning is axis_type.
+            self.filename = file_path
+            self.file_label.setText(f"File: {os.path.basename(file_path)}")
+            self.last_directory = os.path.dirname(file_path)
+            self.settings.setValue("last_directory", self.last_directory)
             self._reset_loaded_state()
+            self._set_axis_context(axis_info, *choice)
             self.original_data = self.data.copy()
             self.pre_drift_data = None
             self.drift_shifts = None
             self.drift_reference_idx = None
-            self.drift_button.setEnabled(True)
+            self.current_spectrum = None
+            self.drift_button.setEnabled(self.data.shape[0] > 1)
+            for button in (self.save_axis_button, self.save_tiff_button,
+                           self.sum_stack_button, self.save_processed_button):
+                button.setEnabled(True)
 
+            info_range = (f"{self.energy[0]:.6g}–{self.energy[-1]:.6g} "
+                          f"{self.axis_units}".rstrip())
             self.metadata_label.setText(
-                f"File loaded: {self.filename}\n"
-                f"Format: {file_format}\n"
-                f"Axis: {energy_path}\n"
-                f"Shape: {self.data.shape}\n"
-                + (
-                    f"Energy range: {self.energy.min():.2f}-{self.energy.max():.2f} eV"
-                    if self.axis_is_energy
-                    else f"Frames: 0-{self.data.shape[0]-1}"
-                )
+                f"File loaded: {file_path}\n"
+                f"Image dataset: {dataset_path}\n"
+                f"Scan-axis dataset: {axis_path}\n"
+                f"Original source axis: {self.axis_hdf5_path}\n"
+                f"{self._axis_status()}\n"
+                f"Shape: {self.data.shape}; scan range: {info_range}"
             )
 
-        except Exception as e:
-            self.metadata_label.setText(f"Failed to load: {e}")
-            QMessageBox.critical(self, "HDF5 loading error", str(e))
+        except Exception as exc:
+            QMessageBox.critical(self, "HDF5 loading error", str(exc))
             return
 
-        # Initialise all sliders silently, then explicitly display a normal frame.
-        # Without this, X/Y valueChanged signals can leave a long cross-section image.
-        sliders = (self.energy_slider, self.x_slider, self.y_slider)
-        for slider in sliders:
-            slider.blockSignals(True)
+        self.energy_slider.blockSignals(True)
         try:
             self.energy_slider.setRange(0, self.data.shape[0] - 1)
             self.energy_slider.setValue(self.data.shape[0] // 2)
-            self.x_slider.setRange(0, self.data.shape[1] - 1)
-            self.x_slider.setValue(self.data.shape[1] // 2)
-            self.y_slider.setRange(0, self.data.shape[2] - 1)
-            self.y_slider.setValue(self.data.shape[2] // 2)
         finally:
-            for slider in sliders:
-                slider.blockSignals(False)
-
+            self.energy_slider.blockSignals(False)
         if not self.add_plot_checkbox.isChecked():
             self.ax_spectrum.clear()
             self.spectrum_canvas.draw()
-
         self.update_image()
 
     def _registration_image(self, image, preprocessing="Intensity"):
@@ -962,6 +1302,7 @@ class HDF5Viewer(QMainWindow):
         self.drift_shifts = total_shifts
         self.drift_reference_idx = reference_idx
         self.drift_algorithm = "Igor/SPELEEM FFT correlation"
+        self.processing_history.append("drift correction: Igor/SPELEEM FFT correlation")
         self.drift_details = {
             "interpolation": interpolation,
             "preprocessing": preprocessing,
@@ -1303,6 +1644,7 @@ class HDF5Viewer(QMainWindow):
         self.drift_shifts = shifts
         self.drift_reference_idx = reference_idx
         self.drift_algorithm = "Phase cross-correlation"
+        self.processing_history.append("drift correction: phase cross-correlation")
         self.drift_details = {
             "method": method,
             "upsample_factor": int(upsample_factor),
@@ -1353,7 +1695,7 @@ class HDF5Viewer(QMainWindow):
         self.ax_spectrum.plot(x_axis, self.drift_shifts[:, 0], label="Y shift")
         self.ax_spectrum.axhline(0, linewidth=0.8)
         self.ax_spectrum.set_title("Calculated XPEEM Drift")
-        self.ax_spectrum.set_xlabel("Energy (eV)" if self.axis_is_energy else "Frame number")
+        self.ax_spectrum.set_xlabel("Frame number")
         self.ax_spectrum.set_ylabel("Applied shift (pixels)")
         self.ax_spectrum.legend()
         self.spectrum_canvas.draw_idle()
@@ -1371,30 +1713,205 @@ class HDF5Viewer(QMainWindow):
         self.drift_reference_idx = None
         self.drift_algorithm = None
         self.drift_details = {}
+        # Do not silently erase the record of an earlier transformation.
+        self.processing_history.append("last drift correction reset to pre-drift data")
         self.update_image()
         self.metadata_label.setText("Last drift correction was reset.")
 
+    def _register_plotted_spectrum(self, line, spectrum, *, label, roi_type,
+                                   roi_pixels=None, roi_vertices=None,
+                                   roi_geometry=None):
+        """Snapshot exactly the displayed trace, axis and acquisition context."""
+        record = {
+            "line": line,
+            "label": label,
+            "x": np.asarray(line.get_xdata(), dtype=np.float64).copy(),
+            "y": np.asarray(line.get_ydata(), dtype=np.float64).copy(),
+            "source_file": os.path.basename(getattr(self, "filename", "") or "unknown"),
+            "source_file_fullpath": getattr(self, "filename", "") or "",
+            "source_image_dataset": getattr(self, "image_hdf5_path", "") or "unknown",
+            "axis_path": (getattr(self, "axis_metadata", {}) or {}).get("axis_path", "") or "unknown",
+            "axis_source_path": getattr(self, "axis_hdf5_path", "") or "unknown",
+            "axis_type": self.axis_type,
+            "axis_units": self.axis_units,
+            "axis_verified": bool(self.axis_verified),
+            "roi_type": roi_type,
+            "roi_pixels": int(roi_pixels) if roi_pixels is not None else None,
+            "roi_vertices_xy_pixels": (np.asarray(roi_vertices, dtype=float).tolist()
+                                        if roi_vertices is not None else None),
+            "roi_geometry": roi_geometry,
+            "processing": ("; ".join(self.processing_history) if self.processing_history
+                           else "no processing recorded in this session; input may already be processed"),
+            "viewer_version": __version__,
+        }
+        self.spectrum_records.append(record)
+        self.current_spectrum_record = record
+        self.current_spectrum = record["y"].copy()
+        return record
+
+    def _visible_spectrum_records(self):
+        """Only offer current plotted spectra, not cleared or drift traces."""
+        if not hasattr(self, "spectrum_records"):
+            return []
+        return [r for r in self.spectrum_records if r["line"] in self.ax_spectrum.lines]
+
     def save_roi_spectrum(self):
-        if self.data is None or self.energy is None:
-            self.metadata_label.setText("No data to save.")
-            return
-        if not hasattr(self, "current_spectrum") or self.current_spectrum is None:
+        """Select a plotted trace and export unmodified numerical data + provenance."""
+        records = self._visible_spectrum_records()
+        if not records:
             QMessageBox.information(
-                self, "No spectrum",
-                "Draw an ROI first, or display the mean spectrum, before saving."
-            )
+                self, "No plotted spectrum",
+                "First plot an ROI, I0 or mean spectrum. The export only offers "
+                "traces currently visible in the spectrum panel.")
             return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Export XPEEM Spectrum")
+        layout = QVBoxLayout(dialog)
+        note = QLabel(
+            "Choose the exact plotted trace to export. The two numerical columns "
+            "are not reprocessed, normalized, smoothed or shifted. "
+            "Experimental conditions are optional manual entries; leave unknown values blank.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        form = QFormLayout()
+        trace_combo = QComboBox(dialog)
+        for i, record in enumerate(records):
+            trace_combo.addItem(f"{i + 1}. {record['label']} — {record['source_file']}", i)
+        trace_combo.setCurrentIndex(len(records) - 1)
+        form.addRow("Plotted spectrum:", trace_combo)
+
+        region = QLineEdit(dialog)
+        form.addRow("ROI/region name:", region)
+        conditions = [
+            ("measurement", "Measurement (e.g. Pb 4f):"),
+            ("photon_energy_eV", "Photon energy (eV):"),
+            ("applied_device_bias_V", "Lateral device bias (V):"),
+            ("specimen_bias_V", "Specimen bias / SEC (V):"),
+            ("illumination", "Illumination / conditions:"),
+        ]
+        edits = {}
+        for key, label in conditions:
+            edit = QLineEdit(dialog)
+            edit.setText(self.spectrum_export_fields.get(key, ""))
+            edits[key] = edit
+            form.addRow(label, edit)
+
+        def set_selected_region(_=None):
+            region.setText(records[trace_combo.currentData()]["label"])
+        trace_combo.currentIndexChanged.connect(set_selected_region)
+        set_selected_region()
+        layout.addLayout(form)
+        include_metadata = QCheckBox("Include comment-prefixed provenance and conditions", dialog)
+        include_metadata.setChecked(True)
+        layout.addWidget(include_metadata)
+        hint = QLabel(
+            "Uncheck for a minimal two-column file. STV is not converted into "
+            "binding energy. Values and units are those of the selected plotted trace.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel, dialog)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        record = records[trace_combo.currentData()]
+        entries = {key: edit.text().strip() for key, edit in edits.items()}
+        # Prevent nonnumeric voltage/energy text from being mislabeled as measurements.
+        for field in ("photon_energy_eV", "applied_device_bias_V", "specimen_bias_V"):
+            value = entries[field]
+            if value:
+                try:
+                    numeric = float(value)
+                    if not np.isfinite(numeric):
+                        raise ValueError("not finite")
+                    entries[field] = format(numeric, ".17g")
+                except ValueError:
+                    QMessageBox.warning(self, "Invalid experimental condition",
+                                        f"{field} must be a finite number or left blank. No file was saved.")
+                    return
+
+        self.spectrum_export_fields = entries
+        region_name = region.text().strip() or record["label"]
+        # The display label is derived only from operator-confirmed axis semantics.
+        col_name = {
+            "stv": "STV_V", "kinetic_energy": "ElectronKineticEnergy_eV",
+            "photon_energy": "PhotonEnergy_eV", "frame": "Frame",
+            "unknown": "ScanCoordinate_unverified",
+        }.get(record["axis_type"], "ScanCoordinate_unverified")
+        if not record["axis_verified"]:
+            col_name = "ScanCoordinate_unverified"
+        metadata = {
+            "viewer_version": record["viewer_version"],
+            "source_file": record["source_file"],
+            "source_image_dataset": record["source_image_dataset"],
+            "axis_path": record["axis_path"],
+            "axis_source_path": record["axis_source_path"],
+            "axis_type": record["axis_type"],
+            "axis_units": record["axis_units"],
+            "axis_verified": str(record["axis_verified"]).lower(),
+            "region_name": region_name,
+            "roi_type": record["roi_type"],
+            "roi_pixels": record["roi_pixels"],
+            "roi_vertices_xy_pixels": record["roi_vertices_xy_pixels"],
+            "roi_mask_method": ("matplotlib.path.contains_points(radius=0.01)"
+                                if record["roi_type"] in ("polygon", "i0_polygon")
+                                else None),
+            "roi_geometry": record["roi_geometry"],
+            "processing": record["processing"],
+            **entries,
+            "columns": f"{col_name} Intensity",
+        }
+        if any(entries.values()):
+            metadata["experimental_conditions_source"] = "manual entry; not instrument-verified"
+
+        basename = Path(record["source_file"]).stem
+        region_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", region_name).strip("_")[:40] or "ROI"
+        default_path = os.path.join(self.last_directory,
+                                    f"{basename}_{region_slug}_spectrum.txt")
         file_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Current Spectrum", self.last_directory, "Text Files (*.txt)"
+            self, "Save Two-Column Spectrum", default_path, "Text Files (*.txt)")
+        if not file_path:
+            return
+        if not file_path.lower().endswith(".txt"):
+            file_path += ".txt"
+        try:
+            write_two_column_spectrum(file_path, record["x"], record["y"],
+                                      metadata, include_metadata.isChecked())
+        except Exception as exc:
+            QMessageBox.critical(self, "Spectrum export error", str(exc))
+            return
+        self.last_directory = os.path.dirname(file_path)
+        self.settings.setValue("last_directory", self.last_directory)
+        self.metadata_label.setText(
+            f"Saved plotted spectrum: {record['label']} to {file_path}\n"
+            f"{len(record['x'])} rows, two numeric columns"
+            + (" with metadata" if include_metadata.isChecked() else " without metadata")
         )
-        if file_path:
-            self.last_directory = os.path.dirname(file_path)
-            axis_name = "Energy (eV)" if self.axis_is_energy else "Frame number"
-            with open(file_path, "w") as f:
-                f.write(f"# {axis_name}, Intensity\n")
-                for x, intensity in zip(self.energy, self.current_spectrum):
-                    f.write(f"{x:.6g}, {intensity:.6f}\n")
-            self.metadata_label.setText(f"Spectrum saved to {file_path}")
+
+    def save_spectrum_figure(self):
+        """Export the lower Matplotlib graph (independent of spectrum data export)."""
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Spectrum Figure",
+            os.path.join(self.last_directory, "xpeem_spectrum.png"),
+            "PNG image (*.png);;PDF document (*.pdf);;SVG vector (*.svg)",
+        )
+        if not dest:
+            return
+        suffix = Path(dest).suffix.lower()
+        if suffix not in (".png", ".pdf", ".svg"):
+            dest += ".png"
+        try:
+            self.spectrum_canvas.figure.savefig(dest, dpi=180, bbox_inches="tight")
+        except Exception as exc:
+            QMessageBox.critical(self, "Spectrum figure export failed", str(exc))
+            return
+        self.last_directory = os.path.dirname(dest)
+        self.settings.setValue("last_directory", self.last_directory)
+        self.metadata_label.setText(f"Spectrum figure saved to {dest}")
 
     def _display_mode_changed(self, *_):
         self._display_range = None
@@ -1440,38 +1957,18 @@ class HDF5Viewer(QMainWindow):
             self.slice_type = "energy"
             self.ax_image.clear()
             self._show_stack_image(self.data[idx, :, :])
-            if self.axis_is_energy:
-                self.ax_image.set_title(f"Frame #{idx} — {self.energy[idx]:.2f} eV")
+            self._redraw_saved_roi_overlays()
+            if self.axis_verified and self.axis_type != "frame":
+                self.ax_image.set_title(
+                    f"Frame #{idx} — {self._axis_label()}: {self.energy[idx]:.6g}")
+            elif not self.axis_verified:
+                self.ax_image.set_title(f"Frame #{idx} — scan value {self.energy[idx]:.6g} (unverified)")
             else:
                 self.ax_image.set_title(f"Frame #{idx}")
             self.canvas.draw()
 
-    def update_x_slice(self):
-        if self.roi_button.isChecked():
-            self.roi_button.setChecked(False)
-            self._remove_roi_selector()
-        idx = self.x_slider.value()
-        if self.data is not None:
-            self.slice_type = "x"
-            self.ax_image.clear()
-            self._show_stack_image(self.data[:, idx, :])
-            self.ax_image.set_title(f"X cross-section @ x={idx}")
-            self.canvas.draw()
-
-    def update_y_slice(self):
-        if self.roi_button.isChecked():
-            self.roi_button.setChecked(False)
-            self._remove_roi_selector()
-        idx = self.y_slider.value()
-        if self.data is not None:
-            self.slice_type = "y"
-            self.ax_image.clear()
-            self._show_stack_image(self.data[:, :, idx])
-            self.ax_image.set_title(f"Y cross-section @ y={idx}")
-            self.canvas.draw()
-
     def _clear_polygon_roi(self):
-        """Disconnect polygon picking and remove its visible artists."""
+        """Disconnect active polygon picking and remove temporary artists only."""
         if self.polygon_cid is not None:
             try:
                 self.canvas.mpl_disconnect(self.polygon_cid)
@@ -1488,7 +1985,57 @@ class HDF5Viewer(QMainWindow):
                 setattr(self, artist_name, None)
         self.polygon_vertices = []
         self.polygon_mode = None
+        self.pending_polygon_color = None
         self.canvas.draw_idle()
+
+    def _clear_saved_roi_overlays(self):
+        """Remove all persisted polygon ROI overlays from the image panel."""
+        for artist in list(getattr(self, "saved_roi_artists", [])):
+            try:
+                artist.remove()
+            except Exception:
+                pass
+        self.saved_roi_artists = []
+        self.saved_roi_overlays = []
+        self.canvas.draw_idle()
+
+    def _redraw_saved_roi_overlays(self):
+        """Redraw persisted ROI overlays after the image axes are refreshed."""
+        for artist in list(getattr(self, "saved_roi_artists", [])):
+            try:
+                artist.remove()
+            except Exception:
+                pass
+        self.saved_roi_artists = []
+        for overlay in getattr(self, "saved_roi_overlays", []):
+            vertices = overlay.get("vertices")
+            if not vertices:
+                continue
+            patch = MplPolygon(
+                vertices,
+                closed=True,
+                fill=False,
+                edgecolor=overlay.get("color", "red"),
+                linewidth=2.0,
+            )
+            self.ax_image.add_patch(patch)
+            self.saved_roi_artists.append(patch)
+        self.canvas.draw_idle()
+
+    def _store_saved_roi_overlay(self, vertices, color, label=None):
+        """Persist a polygon ROI overlay so it stays visible for later selections."""
+        if vertices is None:
+            return
+        try:
+            vertices_list = np.asarray(vertices, dtype=float).tolist()
+        except Exception:
+            return
+        self.saved_roi_overlays.append({
+            "vertices": vertices_list,
+            "color": color,
+            "label": label or "ROI",
+        })
+        self._redraw_saved_roi_overlays()
 
     def _remove_roi_selector(self):
         """Remove any rectangular or polygon ROI selector and visible ROI."""
@@ -1536,6 +2083,7 @@ class HDF5Viewer(QMainWindow):
         self._remove_roi_selector()
         self.polygon_mode = mode
         self.polygon_vertices = []
+        self.pending_polygon_color = self.color_cycle[self.current_color_index % len(self.color_cycle)]
         self.metadata_label.setText(
             "POLYGON ROI: left-click successive boundary points; "
             "DOUBLE-CLICK the final point to close and apply the ROI."
@@ -1558,7 +2106,8 @@ class HDF5Viewer(QMainWindow):
             xs = [p[0] for p in self.polygon_vertices]
             ys = [p[1] for p in self.polygon_vertices]
             (self.polygon_line,) = self.ax_image.plot(
-                xs, ys, "-o", linewidth=1.5, markersize=4
+                xs, ys, "-o", linewidth=1.5, markersize=4,
+                color=self.pending_polygon_color or "red"
             )
             self.canvas.draw_idle()
 
@@ -1582,13 +2131,6 @@ class HDF5Viewer(QMainWindow):
                         pass
                     self.polygon_line = None
 
-                self.polygon_patch = MplPolygon(
-                    vertices, closed=True, fill=False,
-                    edgecolor="red", linewidth=2.0
-                )
-                self.ax_image.add_patch(self.polygon_patch)
-                self.canvas.draw_idle()
-
                 mask = self._polygon_mask(vertices)
                 if not np.any(mask):
                     QMessageBox.warning(self, "Empty ROI", "The selected polygon contains no pixels.")
@@ -1596,13 +2138,18 @@ class HDF5Viewer(QMainWindow):
                     return
 
                 if mode == "spectrum":
-                    self.plot_mask_spectrum(mask, label="Polygon ROI")
+                    self.plot_mask_spectrum(
+                        mask,
+                        label="Polygon ROI",
+                        roi_vertices=vertices,
+                        color=self.pending_polygon_color,
+                    )
                     self.metadata_label.setText(
                         f"Polygon ROI spectrum calculated from {int(mask.sum())} pixels. "
-                        "Click 'Select Polygon ROI Spectrum' again to remove the ROI."
+                        "The ROI overlay and plotted spectrum were retained."
                     )
                 elif mode == "i0":
-                    self._finish_i0_normalization(mask, vertices)
+                    self._finish_i0_normalization(mask, vertices, color=self.pending_polygon_color)
 
         self.polygon_cid = self.canvas.mpl_connect("button_press_event", onclick)
         return True
@@ -1612,14 +2159,14 @@ class HDF5Viewer(QMainWindow):
         if not self.roi_button.isChecked():
             self._remove_roi_selector()
             self.metadata_label.setText(
-                "ROI spectroscopy disabled. The plotted spectrum is retained."
+                "ROI spectroscopy disabled. Existing ROI overlays and plotted spectra are retained."
             )
             return
 
         if not self._start_polygon_selection("spectrum"):
             self.roi_button.setChecked(False)
 
-    def plot_mask_spectrum(self, mask, label="ROI"):
+    def plot_mask_spectrum(self, mask, label="ROI", roi_vertices=None, color=None):
         if self.data is None:
             return
         pixels = self.data[:, mask]
@@ -1628,16 +2175,20 @@ class HDF5Viewer(QMainWindow):
 
         if not self.add_plot_checkbox.isChecked():
             self.ax_spectrum.clear()
-        color = self.color_cycle[self.current_color_index % len(self.color_cycle)]
+            self._clear_saved_roi_overlays()
+        color = color or self.color_cycle[self.current_color_index % len(self.color_cycle)]
         self.current_color_index += 1
-        self.ax_spectrum.plot(
+        (line,) = self.ax_spectrum.plot(
             self.energy, spectrum,
             label=f"{label} {self.current_color_index}", color=color
         )
+        self._register_plotted_spectrum(
+            line, spectrum, label=line.get_label(), roi_type="polygon",
+            roi_pixels=int(mask.sum()), roi_vertices=roi_vertices)
+        if roi_vertices is not None:
+            self._store_saved_roi_overlay(roi_vertices, color, label=line.get_label())
         self.ax_spectrum.set_title("Spectrum from ROI")
-        self.ax_spectrum.set_xlabel(
-            "Energy (eV)" if self.axis_is_energy else "Frame number"
-        )
+        self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel("Intensity")
         self.ax_spectrum.legend()
         self.spectrum_canvas.draw()
@@ -1647,10 +2198,20 @@ class HDF5Viewer(QMainWindow):
         if self.data is None:
             QMessageBox.warning(self, "No data loaded", "Please load an image stack first.")
             return
+        if self.axis_type in ("stv", "kinetic_energy") and self.axis_verified:
+            reply = QMessageBox.question(
+                self, "XPS scan axis — I₀ normalization",
+                "This stack is identified as a photoelectron scan. The I/I₀ and "
+                "optical-density operations are for transmission-style data and "
+                "are not automatically appropriate for XPS intensities. "
+                "Continue only if this operation is intentional.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
         self.roi_button.setChecked(False)
         self._start_polygon_selection("i0")
 
-    def _finish_i0_normalization(self, mask, vertices):
+    def _finish_i0_normalization(self, mask, vertices, color=None):
         i0 = np.nanmean(self.data[:, mask], axis=1)
         self.i0_spectrum = np.asarray(i0, dtype=np.float32)
         self.i0_vertices = np.asarray(vertices, dtype=np.float32)
@@ -1660,14 +2221,16 @@ class HDF5Viewer(QMainWindow):
             self.ax_spectrum.clear()
         color = self.color_cycle[self.current_color_index % len(self.color_cycle)]
         self.current_color_index += 1
-        self.ax_spectrum.plot(
+        (line,) = self.ax_spectrum.plot(
             self.energy, self.i0_spectrum,
             label=f"I₀ ROI {self.current_color_index}", color=color
         )
+        self._register_plotted_spectrum(
+            line, self.i0_spectrum, label=line.get_label(), roi_type="i0_polygon",
+            roi_pixels=int(mask.sum()), roi_vertices=vertices)
+        self._store_saved_roi_overlay(vertices, color, label=line.get_label())
         self.ax_spectrum.set_title("I₀ Spectrum from Background ROI")
-        self.ax_spectrum.set_xlabel(
-            "Energy (eV)" if self.axis_is_energy else "Frame number"
-        )
+        self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel("I₀ intensity")
         self.ax_spectrum.legend()
         self.spectrum_canvas.draw()
@@ -1714,6 +2277,7 @@ class HDF5Viewer(QMainWindow):
             self.i0_normalization_mode = "OD=-ln(I/I0)"
             mode_text = "Optical Density −ln(I/I₀)"
 
+        self.processing_history.append(f"I0 normalization: {self.i0_normalization_mode}")
         self._display_range = None
         self.update_image()
         self.metadata_label.setText(
@@ -1776,11 +2340,15 @@ class HDF5Viewer(QMainWindow):
         spectrum = np.nanmean(roi_data, axis=(1, 2))
 
         self.current_spectrum = spectrum
-        self.ax_spectrum.plot(
+        (line,) = self.ax_spectrum.plot(
             self.energy, spectrum, label=f"ROI {self.current_color_index}", color=color
         )
+        self._register_plotted_spectrum(
+            line, spectrum, label=line.get_label(), roi_type="rectangle",
+            roi_pixels=max(0, xmax-xmin)*max(0, ymax-ymin),
+            roi_geometry=f"x={xmin}:{xmax}; y={ymin}:{ymax}")
         self.ax_spectrum.set_title("Spectrum from ROI")
-        self.ax_spectrum.set_xlabel("Energy (eV)" if self.axis_is_energy else "Frame number")
+        self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel("Intensity")
         self.ax_spectrum.legend()
         self.spectrum_canvas.draw()
@@ -1800,14 +2368,18 @@ class HDF5Viewer(QMainWindow):
         color = self.color_cycle[self.current_color_index % len(self.color_cycle)]
         self.current_color_index += 1
 
-        self.ax_spectrum.plot(
+        (line,) = self.ax_spectrum.plot(
             self.energy,
             mean_spectrum,
             label=f"Mean {self.current_color_index}",
             color=color,
         )
+        circle_mask = self.get_circular_mask(self.data.shape[1:], diameter=972)
+        self._register_plotted_spectrum(
+            line, mean_spectrum, label=line.get_label(), roi_type="central_circle",
+            roi_pixels=int(circle_mask.sum()), roi_geometry="centered; diameter=972 pixels")
         self.ax_spectrum.set_title("Mean Spectrum — Circular Image Area (972 px diameter)")
-        self.ax_spectrum.set_xlabel("Energy (eV)" if self.axis_is_energy else "Frame number")
+        self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel("Intensity")
         self.ax_spectrum.legend()
         self.spectrum_canvas.draw()
@@ -1884,8 +2456,10 @@ class HDF5Viewer(QMainWindow):
         else:
             energy = np.arange(stack.shape[0], dtype=np.float64)
 
-        is_energy = bool(self.axis_is_energy and self.energy is not None and len(self.energy) == stack.shape[0])
-        axis_name = "energy" if is_energy else "frame"
+        axis_type = self.axis_type if self.axis_verified else "unknown"
+        is_energy = axis_type in ("photon_energy", "kinetic_energy")
+        axis_name = ("frame" if axis_type == "frame" else
+                     "energy" if axis_type == "photon_energy" else "scan_axis")
         if getattr(self, "filename", None):
             stem = Path(self.filename).stem
             default_name = f"{stem}_processed.hdf5"
@@ -1931,7 +2505,15 @@ class HDF5Viewer(QMainWindow):
                 xpeem.attrs["NX_class"] = "NXdata"
                 xpeem.attrs["signal"] = "data"
                 xpeem.attrs["axes"] = np.array([axis_name.encode(), b"sample_y", b"sample_x"])
-                xpeem.attrs["axis_is_energy"] = is_energy
+                xpeem.attrs["axis_is_energy"] = is_energy  # Legacy interoperability.
+                xpeem.attrs["axis_type"] = axis_type
+                xpeem.attrs["axis_units"] = self.axis_units if self.axis_verified else ""
+                xpeem.attrs["axis_verified"] = bool(self.axis_verified)
+                xpeem.attrs["axis_source_path"] = self.axis_hdf5_path
+                xpeem.attrs["image_source_path"] = self.image_hdf5_path
+                xpeem.attrs["axis_original_alias"] = self.axis_metadata.get("alias", "")
+                xpeem.attrs["axis_original_long_name"] = self.axis_metadata.get("long_name", "")
+                xpeem.attrs["axis_original_units"] = self.axis_metadata.get("original_units", "")
                 xpeem.attrs[f"{axis_name}_indices"] = 0
                 xpeem.attrs["sample_y_indices"] = 1
                 xpeem.attrs["sample_x_indices"] = 2
@@ -1951,8 +2533,10 @@ class HDF5Viewer(QMainWindow):
                 dset.attrs["preserves_nan"] = True
 
                 e = xpeem.create_dataset(axis_name, data=energy)
-                e.attrs["units"] = "eV" if is_energy else "1"
+                e.attrs["units"] = self.axis_units if self.axis_verified else ""
                 e.attrs["axis"] = 0
+                e.attrs["axis_type"] = axis_type
+                e.attrs["axis_verified"] = bool(self.axis_verified)
 
                 sy = xpeem.create_dataset("sample_y", data=sample_y)
                 sy.attrs["units"] = "pixel"
@@ -2030,6 +2614,10 @@ class HDF5Viewer(QMainWindow):
                         raise ValueError(f"Saved frame {i} differs from working data.")
                 if not np.array_equal(check[f"entry1/xpeem/{axis_name}"][()], energy, equal_nan=True):
                     raise ValueError("Saved axis differs from working axis.")
+                if _axis_text(check["entry1/xpeem"].attrs.get("axis_type")) != axis_type:
+                    raise ValueError("Saved axis type differs from selected type.")
+                if bool(check["entry1/xpeem"].attrs.get("axis_verified", False)) != bool(self.axis_verified):
+                    raise ValueError("Saved axis verification flag differs.")
             self.last_directory = os.path.dirname(save_path)
             self.settings.setValue("last_directory", self.last_directory)
             self.metadata_label.setText(
@@ -2066,10 +2654,10 @@ class HDF5Viewer(QMainWindow):
             elif self.slice_type == "y":
                 self.data = self.data[ymin:ymax, xmin:xmax, :]
 
-            # Update sliders and image
+            self.processing_history.append(
+                f"spatial crop: x={xmin}:{xmax}, y={ymin}:{ymax}")
+            # Update the frame slider and image after cropping.
             self.energy_slider.setMaximum(self.data.shape[0] - 1)
-            self.x_slider.setMaximum(self.data.shape[1] - 1)
-            self.y_slider.setMaximum(self.data.shape[2] - 1)
             self.update_image()
             self.metadata_label.setText("Data cropped to selected ROI.")
 
@@ -2102,6 +2690,8 @@ class HDF5Viewer(QMainWindow):
             denom = tiff_array.astype(np.float32)
             denom[denom == 0] = np.nan
             self.data = self.data.astype(np.float32) / denom[np.newaxis, :, :]
+            self.processing_history.append(
+                f"spatial TIFF division: {os.path.basename(tiff_path)}")
             self.last_normalized_image = self.data[self.energy_slider.value()].copy()
             self.save_tiff_button.setEnabled(True)
             self.metadata_label.setText(
@@ -2299,6 +2889,7 @@ class HDF5Viewer(QMainWindow):
         self.ax_spectrum.set_xlabel("Intensity difference")
         self.ax_spectrum.set_ylabel("Pixels")
         self.canvas.draw_idle()
+        self.spectrum_canvas.draw_idle()
 
         self.metadata_label.setText(
             "CL/CR alignment calculated.\n"
@@ -2474,6 +3065,7 @@ class HDF5Viewer(QMainWindow):
         self.ax_spectrum.set_xlabel("(CL - CR) / (CL + CR)")
         self.ax_spectrum.set_ylabel("Pixels")
         self.canvas.draw_idle()
+        self.spectrum_canvas.draw_idle()
 
         self.metadata_label.setText(
             f"XMCD analysis\n{source_text}\nValid pixels: {finite.size}"
