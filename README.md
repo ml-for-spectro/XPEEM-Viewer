@@ -31,6 +31,21 @@ In case you find this tool useful, share the tool with colleague and acknowledge
 - Built-in processing and workflow help
 
 
+## What's new in v0.1.2
+
+This beamtime-readiness update builds on v0.1.1 without changing the existing drift-correction or XMCD algorithms.
+
+- **Explicit scan-axis identification:** operator confirmation of start voltage (STV, V), electron kinetic energy (eV), photon energy (eV), frame number, or unknown. The source HDF5 axis path and recorded axis values are retained; confirmed semantics are preserved in processed HDF5 exports.
+- **Traceable spectrum export:** choose an individual plotted spectrum and save two whitespace-separated numeric columns, with optional metadata for the axis, source dataset, polygon ROI/pixel count, processing history and user-supplied experimental conditions.
+- **Wider image/spectrum layout:** scrollable controls on the left; a larger image area above the spectral plot on the right, with Add Plot directly above the spectrum.
+- **Persistent color-matched polygon ROIs:** when Add Plot is enabled, multiple polygon outlines remain visible and use the same colors as their corresponding spectra, including when navigating image frames.
+- **Correct drift-axis labeling:** drift versus frame number is identified correctly, without modifying alignment algorithms.
+- **XPS safeguard:** a warning is displayed before applying transmission-style I₀ normalization to an operator-verified STV or kinetic-energy scan.
+
+**Scientific note:** Identifying an STV axis does not calibrate binding energy. No automatic STV-to-binding-energy conversion is performed. This remains research software; quantitative results must be independently validated.
+
+---
+
 ## What's new in v0.1.1
 
 ### Brightness and contrast controls
