@@ -31,6 +31,22 @@ In case you find this tool useful, share the tool with colleague and acknowledge
 - Built-in processing and workflow help
 
 
+## What's new in v0.1.3
+
+This update adds an optional **nominal binding-energy axis** for explicitly verified XPEEM start-voltage (STV) scans.
+
+- **New controls below the spectrum plot:** choose **Original scan axis** or **Nominal BE = hν − STV**, and enter the photon energy in eV.
+- **Reversible display conversion:** all plotted ROI, mean and I₀ spectra switch together while original intensity data and recorded STV scan values remain unchanged.
+- **Conventional BE display:** the nominal binding-energy axis runs from high to low binding energy left-to-right.
+- **Traceable text export:** two-column spectrum exports follow the selected horizontal coordinate and, when metadata is enabled, include the original scan-axis type and range, entered photon energy, and conversion formula.
+- **Safeguards:** conversion requires an operator-verified STV axis, rejects invalid photon energies, and resets when a new dataset is loaded. Photon-energy scans and frame-only datasets cannot use the STV formula.
+
+**Scientific warning:** The conversion `BE_nominal = hν − STV` uses the numerical convention 1 V ↔ 1 eV solely for plotting. Start voltage is **not** generally a calibrated electron kinetic energy. No spectrometer offset, work-function, specimen-bias or electrostatic correction has been applied. Do not interpret these nominal values as calibrated XPS binding energies without independent calibration.
+
+**Compatibility:** v0.1.3 retains the scan-axis confirmation, multiple ROI plotting, color-matched polygon ROIs, HDF5 save/reload and processing tools in v0.1.2.
+
+---
+
 ## What's new in v0.1.2
 
 This beamtime-readiness update builds on v0.1.1 without changing the existing drift-correction or XMCD algorithms.

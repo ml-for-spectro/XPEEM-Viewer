@@ -48,7 +48,7 @@ from PIL import Image
 import numpy as np
 
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 
 AXIS_KINDS = (
@@ -143,6 +143,22 @@ def inspect_scan_axis_metadata(h5file, axis_path, image_path):
         guess = "unknown"
     result["suggested_type"] = guess
     return result
+
+
+def nominal_binding_energy_from_stv(stv_values, photon_energy_eV):
+    """Return *nominal* BE = hν - STV (numeric 1 eV per V convention).
+
+    This is a user-selected DISPLAY transformation, not an XPS calibration.
+    Depending on analyzer/electrostatic settings, STV may not equal electron
+    kinetic energy. No work-function, bias or spectrometer offset is applied.
+    """
+    hv = float(photon_energy_eV)
+    if not np.isfinite(hv) or hv <= 0:
+        raise ValueError("Photon energy must be a positive finite number in eV.")
+    stv = np.asarray(stv_values, dtype=np.float64)
+    if stv.ndim != 1 or not stv.size or not np.all(np.isfinite(stv)):
+        raise ValueError("STV coordinates must be a finite nonempty 1-D array.")
+    return hv - stv
 
 
 def write_two_column_spectrum(path, axis, spectrum, metadata=None, include_metadata=True):
@@ -424,6 +440,37 @@ class HDF5Viewer(QMainWindow):
         self.plot_column.addLayout(plot_header)
         self.plot_column.addWidget(self.spectrum_canvas, stretch=2)
 
+        # Optional DISPLAY-ONLY transform, kept directly below the spectrum x axis.
+        # The underlying stack and scan-axis values remain unchanged.
+        self.spectrum_x_controls = QHBoxLayout()
+        self.spectrum_x_controls.setSpacing(6)
+        self.spectrum_x_controls.addWidget(QLabel("Spectrum X axis:"))
+        self.spectrum_axis_combo = QComboBox()
+        self.spectrum_axis_combo.addItem("Original scan axis", "original")
+        self.spectrum_axis_combo.addItem("Nominal BE = hν − STV", "nominal_be")
+        self.spectrum_axis_combo.setToolTip(
+            "Only for operator-verified STV scans. Nominal BE is hν − STV, "
+            "not a calibrated binding-energy scale. The displayed spectra "
+            "and exports can use this derived coordinate; HDF5 retains STV."
+        )
+        self.spectrum_axis_combo.setEnabled(False)
+        self.spectrum_axis_combo.currentIndexChanged.connect(self._spectrum_axis_control_changed)
+        self.spectrum_x_controls.addWidget(self.spectrum_axis_combo)
+        self.spectrum_x_controls.addWidget(QLabel("hν (eV):"))
+        self.spectrum_hv_edit = QLineEdit()
+        self.spectrum_hv_edit.setFixedWidth(85)
+        self.spectrum_hv_edit.setPlaceholderText("e.g. 200")
+        self.spectrum_hv_edit.setToolTip(
+            "Enter the measured photon energy in eV. One value is applied "
+            "to all plotted STV traces; verify they share the same photon energy."
+        )
+        self.spectrum_hv_edit.setEnabled(False)
+        self.spectrum_hv_edit.editingFinished.connect(self._spectrum_photon_energy_edited)
+        self.spectrum_x_controls.addWidget(self.spectrum_hv_edit)
+        self.spectrum_x_controls.addStretch(1)
+        self.spectrum_x_controls.addWidget(QLabel("Uncalibrated"))
+        self.plot_column.addLayout(self.spectrum_x_controls)
+
         # Use the divider to adjust the control/plot ratio interactively.
         # Avoid storing this in QSettings until the user validates the layout.
         self.main_splitter.setSizes([460, 1040])
@@ -475,6 +522,7 @@ class HDF5Viewer(QMainWindow):
         self.current_spectrum_record = None
         self.processing_history = []
         self.spectrum_export_fields = {}
+        self.spectrum_hv_eV = None
         self.color_cycle = [
             "red",
             "blue",
@@ -732,6 +780,13 @@ class HDF5Viewer(QMainWindow):
         the metadata checkbox for a minimal two-column file. A file can be read
         with <code>np.loadtxt(filename, comments='#')</code>. Experimental
         conditions entered manually are not instrument-verified.</p>
+        <p><b>Nominal binding-energy display:</b> for an explicitly verified
+        start-voltage (STV) scan, enter the photon energy beside the spectrum plot
+        and choose <i>Nominal BE = hν − STV</i>. This recalculates only plotted
+        x-coordinates, not measured data or saved HDF5 axes. It is not a calibrated
+        binding-energy scale; no analyzer offset, work function or bias correction
+        is included. Two-column spectrum export records the chosen coordinate,
+        conversion formula, photon energy and original STV provenance.</p>
 
         <h2>5. I₀ normalization for NEXAFS</h2>
         <p>Use <b>I₀ Normalize Stack</b> when the image contains a clean reference/background
@@ -883,6 +938,7 @@ class HDF5Viewer(QMainWindow):
                 "source_image_path": "TIFF image frames", "suggested_type": "frame",
                 "is_generated_frame": True,
             }, "frame", True)
+            self._reset_spectrum_axis_view()
             self.metadata_label.setText(
                 f"Loaded TIFF: {os.path.basename(file_path)}\n"
                 f"Shape: {self.data.shape}\n"
@@ -895,6 +951,138 @@ class HDF5Viewer(QMainWindow):
                 self, "TIFF load error",
                 f"Could not load the TIFF image/stack:\n{exc}"
             )
+
+    def _reset_spectrum_axis_view(self):
+        """On a new file, force raw coordinates and require a new explicit hν."""
+        self.spectrum_axis_combo.blockSignals(True)
+        self.spectrum_axis_combo.setCurrentIndex(0)
+        self.spectrum_axis_combo.blockSignals(False)
+        self.spectrum_hv_edit.blockSignals(True)
+        self.spectrum_hv_edit.clear()
+        self.spectrum_hv_edit.blockSignals(False)
+        self.spectrum_hv_eV = None
+        self._update_spectrum_axis_controls()
+        self._apply_spectrum_axis_display()
+
+    def _update_spectrum_axis_controls(self):
+        """Only permit conversion when the active scan is verified as STV."""
+        allowed = bool(self.data is not None and
+                       self.axis_verified and self.axis_type == "stv")
+        self.spectrum_axis_combo.setEnabled(allowed)
+        self.spectrum_hv_edit.setEnabled(allowed)
+        if not allowed and self.spectrum_axis_combo.currentData() != "original":
+            self.spectrum_axis_combo.blockSignals(True)
+            self.spectrum_axis_combo.setCurrentIndex(0)
+            self.spectrum_axis_combo.blockSignals(False)
+            self._apply_spectrum_axis_display()
+
+    def _spectrum_axis_control_changed(self, *_):
+        """Change only the plotted x coordinates, never the acquired scan axis."""
+        if self.spectrum_axis_combo.currentData() == "nominal_be":
+            if not (self.axis_type == "stv" and self.axis_verified):
+                QMessageBox.warning(
+                    self, "STV axis required",
+                    "Identify the scanned axis as start voltage (V) first. "
+                    "Nominal binding energy is not available for other scan types."
+                )
+                self._return_to_original_spectrum_axis()
+                return
+            if any(r["axis_type"] != "stv" or not r["axis_verified"]
+                   for r in self._visible_spectrum_records()):
+                QMessageBox.warning(
+                    self, "Incompatible plotted traces",
+                    "The plot contains traces with a different or unverified scan axis. "
+                    "Clear the other traces before selecting nominal BE."
+                )
+                self._return_to_original_spectrum_axis()
+                return
+            hv = self._parse_spectrum_hv()
+            if hv is None:
+                self._return_to_original_spectrum_axis()
+                self.spectrum_hv_edit.setFocus()
+                QMessageBox.information(
+                    self, "Photon energy required",
+                    "Enter a positive photon energy (for example 200 eV), "
+                    "then select nominal BE again."
+                )
+                return
+            self.spectrum_hv_eV = hv
+        self._apply_spectrum_axis_display()
+
+    def _return_to_original_spectrum_axis(self):
+        self.spectrum_axis_combo.blockSignals(True)
+        self.spectrum_axis_combo.setCurrentIndex(0)
+        self.spectrum_axis_combo.blockSignals(False)
+        self._apply_spectrum_axis_display()
+
+    def _parse_spectrum_hv(self):
+        text = self.spectrum_hv_edit.text().strip().replace(",", ".")
+        if not text:
+            return None
+        try:
+            hv = float(text)
+            return hv if np.isfinite(hv) and hv > 0 else None
+        except ValueError:
+            return None
+
+    def _spectrum_photon_energy_edited(self):
+        hv = self._parse_spectrum_hv()
+        if self.spectrum_axis_combo.currentData() == "nominal_be":
+            if hv is None:
+                QMessageBox.warning(
+                    self, "Invalid photon energy",
+                    "Photon energy must be a positive finite number. "
+                    "The previous value is retained."
+                )
+                self.spectrum_hv_edit.blockSignals(True)
+                self.spectrum_hv_edit.setText(
+                    "" if self.spectrum_hv_eV is None else format(self.spectrum_hv_eV, ".12g"))
+                self.spectrum_hv_edit.blockSignals(False)
+                return
+            self.spectrum_hv_eV = hv
+            self._apply_spectrum_axis_display()
+
+    def _apply_spectrum_axis_display(self):
+        """Update plotted ROI/mean/I0 traces in place from preserved raw axes."""
+        title = self.ax_spectrum.get_title()
+        is_scan_spectrum = (title.startswith("Spectrum from ROI") or
+                            title.startswith("I₀ Spectrum") or
+                            title.startswith("Mean Spectrum"))
+        if not is_scan_spectrum:
+            return  # Drift plots, XMCD histograms etc. must not be relabeled.
+        records = self._visible_spectrum_records()
+        derived = self.spectrum_axis_combo.currentData() == "nominal_be"
+        if derived and (self.spectrum_hv_eV is None or any(
+                r["axis_type"] != "stv" or not r["axis_verified"] for r in records)):
+            self._return_to_original_spectrum_axis()
+            return
+        for record in records:
+            raw = np.asarray(record.get("x_raw", record["x"]), dtype=np.float64)
+            if derived:
+                shown = nominal_binding_energy_from_stv(raw, self.spectrum_hv_eV)
+                record["display_axis_type"] = "nominal_binding_energy"
+                record["display_axis_units"] = "eV"
+                record["display_hv_eV"] = self.spectrum_hv_eV
+                record["display_formula"] = "Nominal_BE_eV = hv_eV - STV_V (uncalibrated)"
+            else:
+                shown = raw.copy()
+                record["display_axis_type"] = record["axis_type"]
+                record["display_axis_units"] = record["axis_units"]
+                record["display_hv_eV"] = None
+                record["display_formula"] = None
+            record["x"] = shown.copy()
+            record["line"].set_xdata(shown)
+        self.ax_spectrum.set_xlabel(
+            "Nominal binding energy (eV) — hν − STV (uncalibrated)"
+            if derived else self._axis_label()
+        )
+        if records:
+            self.ax_spectrum.relim()
+            self.ax_spectrum.autoscale_view()
+        # Conventional XPS BE plots run from larger BE (left) to smaller (right).
+        if bool(self.ax_spectrum.xaxis_inverted()) != bool(derived):
+            self.ax_spectrum.invert_xaxis()
+        self.spectrum_canvas.draw_idle()
 
     def _axis_label(self):
         if not self.axis_verified:
@@ -1007,6 +1195,7 @@ class HDF5Viewer(QMainWindow):
                 record["axis_verified"] = self.axis_verified
                 record["axis_path"] = self.axis_metadata.get("axis_path", "unknown")
                 record["axis_source_path"] = self.axis_hdf5_path
+        self._update_spectrum_axis_controls()
         self._refresh_axis_labels()
         self.metadata_label.setText(self._axis_status())
 
@@ -1019,7 +1208,7 @@ class HDF5Viewer(QMainWindow):
                             title.startswith("I₀ Spectrum") or
                             title.startswith("Mean Spectrum"))
         if self.ax_spectrum.lines and is_scan_spectrum:
-            self.ax_spectrum.set_xlabel(self._axis_label())
+            self._apply_spectrum_axis_display()
         self.spectrum_canvas.draw_idle()
         if self.slice_type == "energy":
             self.update_image()
@@ -1068,6 +1257,7 @@ class HDF5Viewer(QMainWindow):
             self.settings.setValue("last_directory", self.last_directory)
             self._reset_loaded_state()
             self._set_axis_context(axis_info, *choice)
+            self._reset_spectrum_axis_view()
             self.original_data = self.data.copy()
             self.pre_drift_data = None
             self.drift_shifts = None
@@ -1726,6 +1916,11 @@ class HDF5Viewer(QMainWindow):
             "line": line,
             "label": label,
             "x": np.asarray(line.get_xdata(), dtype=np.float64).copy(),
+            "x_raw": np.asarray(line.get_xdata(), dtype=np.float64).copy(),
+            "display_axis_type": self.axis_type,
+            "display_axis_units": self.axis_units,
+            "display_hv_eV": None,
+            "display_formula": None,
             "y": np.asarray(line.get_ydata(), dtype=np.float64).copy(),
             "source_file": os.path.basename(getattr(self, "filename", "") or "unknown"),
             "source_file_fullpath": getattr(self, "filename", "") or "",
@@ -1769,8 +1964,9 @@ class HDF5Viewer(QMainWindow):
         dialog.setWindowTitle("Export XPEEM Spectrum")
         layout = QVBoxLayout(dialog)
         note = QLabel(
-            "Choose the exact plotted trace to export. The two numerical columns "
-            "are not reprocessed, normalized, smoothed or shifted. "
+            "Choose the exact plotted trace to export. The intensity column is "
+            "unchanged; the first column follows the displayed x-axis choice "
+            "(original STV or nominal hν − STV). "
             "Experimental conditions are optional manual entries; leave unknown values blank.")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -1798,7 +1994,10 @@ class HDF5Viewer(QMainWindow):
             form.addRow(label, edit)
 
         def set_selected_region(_=None):
-            region.setText(records[trace_combo.currentData()]["label"])
+            chosen = records[trace_combo.currentData()]
+            region.setText(chosen["label"])
+            if chosen.get("display_axis_type") == "nominal_binding_energy":
+                edits["photon_energy_eV"].setText(format(chosen["display_hv_eV"], ".12g"))
         trace_combo.currentIndexChanged.connect(set_selected_region)
         set_selected_region()
         layout.addLayout(form)
@@ -1806,8 +2005,9 @@ class HDF5Viewer(QMainWindow):
         include_metadata.setChecked(True)
         layout.addWidget(include_metadata)
         hint = QLabel(
-            "Uncheck for a minimal two-column file. STV is not converted into "
-            "binding energy. Values and units are those of the selected plotted trace.")
+            "Uncheck for a minimal two-column file. The two columns follow the "
+            "selected plotted trace. Nominal BE = hν − STV is a display-only, "
+            "uncalibrated conversion; original STV data are preserved.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel, dialog)
@@ -1833,6 +2033,19 @@ class HDF5Viewer(QMainWindow):
                                         f"{field} must be a finite number or left blank. No file was saved.")
                     return
 
+        if record.get("display_axis_type") == "nominal_binding_energy":
+            hv_used = float(record["display_hv_eV"])
+            entered_hv = entries.get("photon_energy_eV", "")
+            if entered_hv and not np.isclose(float(entered_hv), hv_used,
+                                             rtol=0, atol=1e-8):
+                QMessageBox.warning(
+                    self, "Photon energy mismatch",
+                    f"The plotted binding-energy axis used hν = {hv_used:.9g} eV, "
+                    f"but the export form contains {entered_hv} eV. "
+                    "Use the same photon energy to avoid inconsistent metadata."
+                )
+                return
+            entries["photon_energy_eV"] = format(hv_used, ".17g")
         self.spectrum_export_fields = entries
         region_name = region.text().strip() or record["label"]
         # The display label is derived only from operator-confirmed axis semantics.
@@ -1843,6 +2056,8 @@ class HDF5Viewer(QMainWindow):
         }.get(record["axis_type"], "ScanCoordinate_unverified")
         if not record["axis_verified"]:
             col_name = "ScanCoordinate_unverified"
+        if record.get("display_axis_type") == "nominal_binding_energy":
+            col_name = "NominalBindingEnergy_eV"
         metadata = {
             "viewer_version": record["viewer_version"],
             "source_file": record["source_file"],
@@ -1852,6 +2067,14 @@ class HDF5Viewer(QMainWindow):
             "axis_type": record["axis_type"],
             "axis_units": record["axis_units"],
             "axis_verified": str(record["axis_verified"]).lower(),
+            "display_axis_type": record.get("display_axis_type", record["axis_type"]),
+            "display_axis_units": record.get("display_axis_units", record["axis_units"]),
+            "display_formula": record.get("display_formula"),
+            "display_hv_eV": record.get("display_hv_eV"),
+            "source_scan_axis_type": record["axis_type"],
+            "source_scan_axis_units": record["axis_units"],
+            "source_scan_range": [float(record["x_raw"][0]),
+                                  float(record["x_raw"][-1])],
             "region_name": region_name,
             "roi_type": record["roi_type"],
             "roi_pixels": record["roi_pixels"],
@@ -2191,6 +2414,7 @@ class HDF5Viewer(QMainWindow):
         self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel("Intensity")
         self.ax_spectrum.legend()
+        self._apply_spectrum_axis_display()
         self.spectrum_canvas.draw()
 
     def start_i0_normalization(self):
@@ -2233,6 +2457,7 @@ class HDF5Viewer(QMainWindow):
         self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel("I₀ intensity")
         self.ax_spectrum.legend()
+        self._apply_spectrum_axis_display()
         self.spectrum_canvas.draw()
 
         if np.any(~np.isfinite(self.i0_spectrum)) or np.any(self.i0_spectrum <= 0):
@@ -2351,6 +2576,7 @@ class HDF5Viewer(QMainWindow):
         self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel("Intensity")
         self.ax_spectrum.legend()
+        self._apply_spectrum_axis_display()
         self.spectrum_canvas.draw()
 
     def show_mean_spectrum(self):
@@ -2382,6 +2608,7 @@ class HDF5Viewer(QMainWindow):
         self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel("Intensity")
         self.ax_spectrum.legend()
+        self._apply_spectrum_axis_display()
         self.spectrum_canvas.draw()
         self.metadata_label.setText("Displayed mean spectrum from the central circular image area (972 px diameter).")
 
