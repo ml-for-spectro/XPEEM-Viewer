@@ -5,6 +5,7 @@ import h5py
 import time
 import json
 import re
+from html import escape as html_escape
 from pathlib import Path
 from PySide6.QtWidgets import (
     QApplication,
@@ -48,7 +49,7 @@ from PIL import Image
 import numpy as np
 
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 
 AXIS_KINDS = (
@@ -159,6 +160,37 @@ def nominal_binding_energy_from_stv(stv_values, photon_energy_eV):
     if stv.ndim != 1 or not stv.size or not np.all(np.isfinite(stv)):
         raise ValueError("STV coordinates must be a finite nonempty 1-D array.")
     return hv - stv
+
+
+def max_normalized_spectrum(values):
+    """Normalize a trace by its positive finite maximum, retaining NaN positions.
+
+    Return (result, divisor) where divisor is None if normalization is invalid.
+    Raw data never change; zero-only/all-nonpositive traces are not normalized.
+    """
+    raw = np.asarray(values, dtype=np.float64)
+    finite = raw[np.isfinite(raw)]
+    if not finite.size:
+        return raw.copy(), None
+    max_value = float(np.max(finite))
+    if max_value <= 0.0:
+        return raw.copy(), None
+    return raw / max_value, max_value
+
+
+def translated_polygon_vertices(vertices, dx, dy, image_shape):
+    """Translate polygon by integral pixels, rejecting out-of-image vertices."""
+    coords = np.asarray(vertices, dtype=np.float64)
+    if coords.ndim != 2 or coords.shape[1] != 2 or len(coords) < 3:
+        raise ValueError("An ROI needs at least three (x, y) polygon vertices.")
+    if not np.all(np.isfinite(coords)):
+        raise ValueError("ROI coordinates must be finite.")
+    ny, nx = map(int, image_shape)
+    delta = np.asarray([int(dx), int(dy)], dtype=np.int64)
+    shifted = coords + delta
+    if np.any(shifted[:, 0] < 0) or np.any(shifted[:, 0] > nx - 1) or np.any(shifted[:, 1] < 0) or np.any(shifted[:, 1] > ny - 1):
+        raise ValueError("Copied ROI would extend beyond the image; move it inside the frame.")
+    return shifted
 
 
 def write_two_column_spectrum(path, axis, spectrum, metadata=None, include_metadata=True):
@@ -324,6 +356,49 @@ class HDF5Viewer(QMainWindow):
         self.save_spectrum_button.clicked.connect(self.save_roi_spectrum)
         spectroscopy_layout.addWidget(self.save_spectrum_button, 2, 0, 1, 2)
 
+        # Store reusable completed polygon ROIs, separate from temporary picking.
+        self.roi_manager_combo = QComboBox()
+        self.roi_manager_combo.setToolTip(
+            "Previously completed polygon ROIs in this image. Select one to reuse "
+            "with identical vertices or duplicate and translate it by whole pixels.")
+        spectroscopy_layout.addWidget(QLabel("Reuse polygon ROI:"), 3, 0)
+        spectroscopy_layout.addWidget(self.roi_manager_combo, 3, 1)
+        self.reuse_roi_button = QPushButton("Replot same ROI")
+        self.reuse_roi_button.clicked.connect(self.replot_saved_roi)
+        self.reuse_roi_button.setEnabled(False)
+        spectroscopy_layout.addWidget(self.reuse_roi_button, 4, 0)
+        self.duplicate_roi_button = QPushButton("Duplicate && Move ROI")
+        self.duplicate_roi_button.clicked.connect(self.begin_duplicate_roi_move)
+        self.duplicate_roi_button.setEnabled(False)
+        spectroscopy_layout.addWidget(self.duplicate_roi_button, 4, 1)
+        # Context-aware action: cancel an unfinished copy, or undo the last
+        # completed polygon ROI (outline + corresponding plotted spectrum).
+        self.cancel_roi_move_button = QPushButton("Undo last ROI")
+        self.cancel_roi_move_button.setToolTip(
+            "During ROI movement: cancel the unfinished copy. After placement: "
+            "remove the most recently added polygon ROI and its plotted spectrum. "
+            "This never reverses data processing such as I0 normalization.")
+        self.cancel_roi_move_button.clicked.connect(self._cancel_or_undo_last_roi)
+        self.cancel_roi_move_button.setEnabled(False)
+        spectroscopy_layout.addWidget(self.cancel_roi_move_button, 5, 0, 1, 2)
+
+        # Clear only ROI templates/outlines, without affecting plotted spectra,
+        # or start a fresh comparison with the same loaded image stack.
+        self.clear_roi_manager_button = QPushButton("Clear ROI Manager")
+        self.clear_roi_manager_button.setToolTip(
+            "Remove all saved polygon ROIs and their outlines from the image. "
+            "Keep existing plotted spectra and the loaded data unchanged.")
+        self.clear_roi_manager_button.clicked.connect(self.clear_roi_manager)
+        spectroscopy_layout.addWidget(self.clear_roi_manager_button, 6, 0)
+
+        self.reset_plots_rois_button = QPushButton("Reset Plots + ROIs")
+        self.reset_plots_rois_button.setToolTip(
+            "Clear all plotted spectra, spectrum-export records, cursor markers "
+            "and polygon ROI outlines. Keep the current loaded stack and "
+            "processing state unchanged.")
+        self.reset_plots_rois_button.clicked.connect(self.reset_plots_and_rois)
+        spectroscopy_layout.addWidget(self.reset_plots_rois_button, 6, 1)
+
         # 4. XMCD workflow
         self.xmcd_group = QGroupBox("XMCD")
         xmcd_layout = QVBoxLayout(self.xmcd_group)
@@ -378,6 +453,16 @@ class HDF5Viewer(QMainWindow):
         )
         plot_header = QHBoxLayout()
         plot_header.addWidget(self.add_plot_checkbox)
+        self.normalize_spectrum_checkbox = QCheckBox("Normalize each to max")
+        self.normalize_spectrum_checkbox.setToolTip(
+            "Display only: each spectrum is divided by its own positive maximum. "
+            "Spectral exports continue to contain RAW intensity values.")
+        self.normalize_spectrum_checkbox.toggled.connect(self._apply_spectrum_axis_display)
+        plot_header.addWidget(self.normalize_spectrum_checkbox)
+        self.crosshair_checkbox = QCheckBox("Crosshair")
+        self.crosshair_checkbox.setChecked(True)
+        self.crosshair_checkbox.toggled.connect(self._crosshair_toggled)
+        plot_header.addWidget(self.crosshair_checkbox)
         plot_header.addStretch(1)
         self.save_spectrum_figure_button = QPushButton("Save spectrum figure")
         self.save_spectrum_figure_button.setToolTip(
@@ -470,6 +555,14 @@ class HDF5Viewer(QMainWindow):
         self.spectrum_x_controls.addStretch(1)
         self.spectrum_x_controls.addWidget(QLabel("Uncalibrated"))
         self.plot_column.addLayout(self.spectrum_x_controls)
+        self.cursor_readout_label = QLabel("Cursor: move the pointer over a spectrum to read values")
+        self.cursor_readout_label.setWordWrap(True)
+        self.cursor_readout_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.plot_column.addWidget(self.cursor_readout_label)
+        self.cursor_line = None
+        self.cursor_markers = []
+        self.spectrum_canvas.mpl_connect("motion_notify_event", self._on_spectrum_motion)
+        self.spectrum_canvas.mpl_connect("figure_leave_event", self._hide_spectrum_cursor)
 
         # Use the divider to adjust the control/plot ratio interactively.
         # Avoid storing this in QSettings until the user validates the layout.
@@ -512,6 +605,9 @@ class HDF5Viewer(QMainWindow):
         self.pending_polygon_color = None
         self.saved_roi_overlays = []
         self.saved_roi_artists = []
+        self.roi_copy_state = None
+        self.roi_copy_cids = []
+        self.roi_copy_artist = None
         self.i0_spectrum = None
         self.i0_vertices = None
         self.i0_normalization_mode = None
@@ -803,6 +899,26 @@ class HDF5Viewer(QMainWindow):
         <p>When the processed stack is saved as HDF5, the I₀ spectrum, polygon vertices and
         selected normalization mode are stored in the processing metadata.</p>
 
+        <h2>New in v0.1.4: spectral comparison and reusable ROIs</h2>
+        <p><b>Normalize each to max</b> scales each displayed trace by its own
+        positive finite maximum, without changing intensity arrays. Spectrum text
+        exports continue to contain RAW intensities with normalization metadata.</p>
+        <p><b>Crosshair</b> follows the mouse on the spectrum. For each visible ROI,
+        the colored readout shows the nearest acquired coordinate and value.</p>
+        <p><b>Replot same ROI</b> extracts a fresh trace using exactly the stored polygon.
+        <b>Duplicate &amp; Move ROI</b> creates a dashed preview: drag inside the
+        polygon, then release to finalize a whole-pixel translation. The pixel
+        count is checked to prevent accidental geometry changes. <b>Cancel ROI move</b>
+        discards an unfinished preview; <b>Undo last ROI</b> removes the most recently
+        added polygon together with its matching plotted spectrum after placement.
+        <b>Clear ROI Manager</b> removes all saved polygon templates and outlines
+        while keeping plotted curves. <b>Reset Plots + ROIs</b> clears the graph,
+        exportable spectra and polygon outlines while keeping the current image stack
+        and all image processing untouched. Add Plot is enabled automatically when
+        duplicating to retain previous traces.</p>
+        <p>After completing a polygon, the Select Polygon ROI Spectrum button now
+        resets automatically; one click starts the next polygon.</p>
+
         <h2>6. Zoom and navigation</h2>
         <p>Use the Matplotlib toolbar above the images. The magnifying-glass tool zooms into
         a rectangle, Pan moves around a zoomed image, and Home restores the complete view.
@@ -856,6 +972,8 @@ class HDF5Viewer(QMainWindow):
         self.processing_history = []
         self.spectrum_export_fields = {}
         self.current_spectrum_record = None
+        self._cancel_roi_move(silent=True)
+        self.roi_button.setChecked(False)
         # Existing plot artists may remain when Add Plot is checked; their
         # associated spectrum records retain the provenance of the old source.
         self._clear_polygon_roi()
@@ -1042,8 +1160,9 @@ class HDF5Viewer(QMainWindow):
             self.spectrum_hv_eV = hv
             self._apply_spectrum_axis_display()
 
-    def _apply_spectrum_axis_display(self):
-        """Update plotted ROI/mean/I0 traces in place from preserved raw axes."""
+    def _apply_spectrum_axis_display(self, *_):
+        """Update axes and display-only normalization from preserved raw traces."""
+        self._clear_cursor_artists()
         title = self.ax_spectrum.get_title()
         is_scan_spectrum = (title.startswith("Spectrum from ROI") or
                             title.startswith("I₀ Spectrum") or
@@ -1072,6 +1191,17 @@ class HDF5Viewer(QMainWindow):
                 record["display_formula"] = None
             record["x"] = shown.copy()
             record["line"].set_xdata(shown)
+            if self.normalize_spectrum_checkbox.isChecked():
+                display_y, divisor = max_normalized_spectrum(record["y"])
+            else:
+                display_y, divisor = np.asarray(record["y"], dtype=np.float64).copy(), None
+            record["display_intensity_normalized"] = divisor is not None
+            record["display_normalization_divisor"] = divisor
+            record["line"].set_ydata(display_y)
+        self.ax_spectrum.set_ylabel(
+            "Intensity / individual maximum" if self.normalize_spectrum_checkbox.isChecked()
+            else "Intensity"
+        )
         self.ax_spectrum.set_xlabel(
             "Nominal binding energy (eV) — hν − STV (uncalibrated)"
             if derived else self._axis_label()
@@ -1911,19 +2041,32 @@ class HDF5Viewer(QMainWindow):
     def _register_plotted_spectrum(self, line, spectrum, *, label, roi_type,
                                    roi_pixels=None, roi_vertices=None,
                                    roi_geometry=None):
-        """Snapshot exactly the displayed trace, axis and acquisition context."""
+        """Snapshot the raw trace and label its plotted line with the source file.
+
+        Keep the short ROI name separately from the legend label so exports
+        still have a clean region name, even when comparing different files.
+        """
+        source_path = getattr(self, "filename", "") or ""
+        source_name = os.path.basename(source_path) if source_path else "unknown"
+        legend_label = f"{label} ({source_name})" if source_name != "unknown" else label
+        line.set_label(legend_label)
         record = {
             "line": line,
             "label": label,
+            "legend_label": legend_label,
             "x": np.asarray(line.get_xdata(), dtype=np.float64).copy(),
             "x_raw": np.asarray(line.get_xdata(), dtype=np.float64).copy(),
             "display_axis_type": self.axis_type,
             "display_axis_units": self.axis_units,
             "display_hv_eV": None,
             "display_formula": None,
-            "y": np.asarray(line.get_ydata(), dtype=np.float64).copy(),
-            "source_file": os.path.basename(getattr(self, "filename", "") or "unknown"),
-            "source_file_fullpath": getattr(self, "filename", "") or "",
+            "y": np.asarray(spectrum, dtype=np.float64).copy(),  # RAW; display may be normalized
+            "display_intensity_normalized": False,
+            "display_normalization_divisor": None,
+            "roi_copy_source": None,
+            "roi_translation_pixels": None,
+            "source_file": source_name,
+            "source_file_fullpath": source_path,
             "source_image_dataset": getattr(self, "image_hdf5_path", "") or "unknown",
             "axis_path": (getattr(self, "axis_metadata", {}) or {}).get("axis_path", "") or "unknown",
             "axis_source_path": getattr(self, "axis_hdf5_path", "") or "unknown",
@@ -1965,7 +2108,7 @@ class HDF5Viewer(QMainWindow):
         layout = QVBoxLayout(dialog)
         note = QLabel(
             "Choose the exact plotted trace to export. The intensity column is "
-            "unchanged; the first column follows the displayed x-axis choice "
+            "RAW, even if Normalize each to max is checked; the first column follows the displayed x-axis choice "
             "(original STV or nominal hν − STV). "
             "Experimental conditions are optional manual entries; leave unknown values blank.")
         note.setWordWrap(True)
@@ -1973,7 +2116,7 @@ class HDF5Viewer(QMainWindow):
         form = QFormLayout()
         trace_combo = QComboBox(dialog)
         for i, record in enumerate(records):
-            trace_combo.addItem(f"{i + 1}. {record['label']} — {record['source_file']}", i)
+            trace_combo.addItem(f"{i + 1}. {record.get('legend_label', record['label'])}", i)
         trace_combo.setCurrentIndex(len(records) - 1)
         form.addRow("Plotted spectrum:", trace_combo)
 
@@ -2084,8 +2227,13 @@ class HDF5Viewer(QMainWindow):
                                 else None),
             "roi_geometry": record["roi_geometry"],
             "processing": record["processing"],
+            "roi_copy_source": record.get("roi_copy_source"),
+            "roi_translation_pixels": record.get("roi_translation_pixels"),
+            "plot_normalized_to_max": str(bool(record.get("display_intensity_normalized"))).lower(),
+            "plot_normalization_divisor": record.get("display_normalization_divisor"),
+            "export_intensity_is_raw": "true",
             **entries,
-            "columns": f"{col_name} Intensity",
+            "columns": f"{col_name} Intensity_RAW",
         }
         if any(entries.values()):
             metadata["experimental_conditions_source"] = "manual entry; not instrument-verified"
@@ -2136,6 +2284,69 @@ class HDF5Viewer(QMainWindow):
         self.settings.setValue("last_directory", self.last_directory)
         self.metadata_label.setText(f"Spectrum figure saved to {dest}")
 
+    def _clear_cursor_artists(self):
+        """Remove cursor artists before autoscaling or switching plot modes."""
+        for artist in [getattr(self, "cursor_line", None)] + list(getattr(self, "cursor_markers", [])):
+            if artist is None:
+                continue
+            try:
+                artist.remove()
+            except (ValueError, AttributeError):
+                pass
+        self.cursor_line = None
+        self.cursor_markers = []
+
+    def _hide_spectrum_cursor(self, *_):
+        self._clear_cursor_artists()
+        self.cursor_readout_label.setText(
+            "Cursor: move the pointer over a spectrum to read values")
+        self.spectrum_canvas.draw_idle()
+
+    def _crosshair_toggled(self, checked):
+        if not checked:
+            self._hide_spectrum_cursor()
+
+    def _on_spectrum_motion(self, event):
+        """Colored nearest-measured-point readouts for every visible ROI trace."""
+        if (not self.crosshair_checkbox.isChecked() or event.inaxes is not self.ax_spectrum
+                or event.xdata is None):
+            if self.cursor_line is not None:
+                self._hide_spectrum_cursor()
+            return
+        records = self._visible_spectrum_records()
+        if not records:
+            return
+        self._clear_cursor_artists()
+        cursor_x = float(event.xdata)
+        self.cursor_line = self.ax_spectrum.axvline(
+            cursor_x, color="gray", linestyle="--", linewidth=0.8, alpha=0.8)
+        units = self.ax_spectrum.get_xlabel()
+        parts = [f"<b>Cursor x = {cursor_x:.6g}</b> ({html_escape(units)})"]
+        for record in records:
+            x = np.asarray(record["line"].get_xdata(), dtype=np.float64)
+            y = np.asarray(record["line"].get_ydata(), dtype=np.float64)
+            finite = np.isfinite(x) & np.isfinite(y)
+            if not np.any(finite):
+                continue
+            valid = np.flatnonzero(finite)
+            idx = int(valid[np.argmin(np.abs(x[finite] - cursor_x))])
+            # Never report an endpoint as though it had been measured beyond the range.
+            if cursor_x < np.min(x[finite]) or cursor_x > np.max(x[finite]):
+                continue
+            color = record["line"].get_color()
+            (marker,) = self.ax_spectrum.plot(
+                [float(x[idx])], [float(y[idx])], marker="o", markersize=5,
+                color=color, markeredgecolor="white", markeredgewidth=0.5,
+                linestyle="None", zorder=20)
+            self.cursor_markers.append(marker)
+            color_html = html_escape(str(color), quote=True)
+            label_html = html_escape(str(record.get("legend_label", record["label"])))
+            parts.append(
+                f'<span style="color:{color_html}"><b>{label_html}:</b> '
+                f'x={x[idx]:.6g}, y={y[idx]:.6g}</span>')
+        self.cursor_readout_label.setText(" &nbsp; | &nbsp; ".join(parts))
+        self.spectrum_canvas.draw_idle()
+
     def _display_mode_changed(self, *_):
         self._display_range = None
         self._apply_display()
@@ -2178,6 +2389,8 @@ class HDF5Viewer(QMainWindow):
         idx = self.energy_slider.value()
         if self.data is not None:
             self.slice_type = "energy"
+            if self.roi_copy_state is not None:
+                self._cancel_roi_move(silent=True)
             self.ax_image.clear()
             self._show_stack_image(self.data[idx, :, :])
             self._redraw_saved_roi_overlays()
@@ -2209,10 +2422,346 @@ class HDF5Viewer(QMainWindow):
         self.polygon_vertices = []
         self.polygon_mode = None
         self.pending_polygon_color = None
+        self._refresh_cancel_roi_button()
+        self.canvas.draw_idle()
+
+    def _refresh_roi_manager(self, select_last=False):
+        """Keep the ROI selector synchronized with the currently saved polygons."""
+        combo = self.roi_manager_combo
+        previous = combo.currentIndex()
+        combo.blockSignals(True)
+        combo.clear()
+        for index, roi in enumerate(self.saved_roi_overlays):
+            n = roi.get("pixels")
+            text = f"{roi['label']} — {n} px" if n is not None else roi["label"]
+            combo.addItem(text, index)
+        if self.saved_roi_overlays:
+            combo.setCurrentIndex(len(self.saved_roi_overlays) - 1 if select_last
+                                  else max(0, min(previous, len(self.saved_roi_overlays) - 1)))
+        combo.blockSignals(False)
+        enabled = bool(self.saved_roi_overlays and self.data is not None)
+        self.reuse_roi_button.setEnabled(enabled)
+        self.duplicate_roi_button.setEnabled(enabled)
+        self._refresh_cancel_roi_button()
+
+    def _refresh_cancel_roi_button(self):
+        """Keep a single button useful before and after a duplicate is placed."""
+        button = getattr(self, "cancel_roi_move_button", None)
+        if button is None:
+            return
+        if getattr(self, "roi_copy_state", None) is not None:
+            button.setText("Cancel ROI move")
+            button.setEnabled(True)
+        elif getattr(self, "polygon_mode", None) is not None:
+            button.setText("Cancel ROI selection")
+            button.setEnabled(True)
+        else:
+            button.setText("Undo last ROI")
+            button.setEnabled(bool(getattr(self, "saved_roi_overlays", [])))
+
+    def _cancel_or_undo_last_roi(self, *_):
+        """Cancel a pending operation, otherwise remove the latest finished ROI."""
+        if self.roi_copy_state is not None:
+            self._cancel_roi_move()
+        elif self.polygon_mode is not None:
+            self._remove_roi_selector()
+            self.roi_button.setChecked(False)
+            self.metadata_label.setText("Unfinished ROI selection cancelled. Existing ROIs were retained.")
+        else:
+            self.undo_last_roi()
+        self._refresh_cancel_roi_button()
+
+    def undo_last_roi(self):
+        """Remove the newest polygon outline and precisely its paired trace.
+
+        The image data / processing history are deliberately never reverted.
+        In particular, removing an I0 polygon does not reverse normalization.
+        """
+        if not self.saved_roi_overlays:
+            return
+        overlay = self.saved_roi_overlays.pop()
+        associated_record = overlay.get("spectrum_record")
+        if associated_record is not None:
+            line = associated_record.get("line")
+            if line is not None:
+                try:
+                    line.remove()
+                except (ValueError, AttributeError):
+                    pass
+            self.spectrum_records = [r for r in self.spectrum_records
+                                     if r is not associated_record]
+        else:
+            # Backward-compatibility for overlays lacking an explicit link.
+            # Do NOT delete a curve merely because its text label matches.
+            line = None
+
+        visible = self._visible_spectrum_records()
+        self.current_spectrum_record = visible[-1] if visible else None
+        self.current_spectrum = (np.asarray(visible[-1]["y"]).copy()
+                                 if visible else None)
+        self._clear_cursor_artists()
+        self._redraw_saved_roi_overlays()
+        self._refresh_roi_manager(select_last=True)
+        if visible:
+            self.ax_spectrum.legend()
+            self._apply_spectrum_axis_display()
+        else:
+            legend = self.ax_spectrum.get_legend()
+            if legend is not None:
+                legend.remove()
+            self.ax_spectrum.relim()
+            self.ax_spectrum.autoscale_view()
+        self.spectrum_canvas.draw_idle()
+        suffix = (" The earlier I0 processing is unchanged."
+                  if associated_record is not None
+                  and associated_record.get("roi_type") == "i0_polygon"
+                  else "")
+        self.metadata_label.setText(
+            f"Removed last ROI: {overlay.get('label', 'ROI')} (outline and spectrum)."
+            + suffix)
+
+    def clear_roi_manager(self, *_):
+        """Clear reusable polygon templates and outlines, retaining all spectra.
+
+        This intentionally has a different scope from Reset Plots + ROIs.
+        Any existing lines remain traceable/exportable with their ROI metadata.
+        """
+        n = len(self.saved_roi_overlays)
+        pending = self.roi_copy_state is not None
+        self._remove_roi_selector()  # also cancels a preview or unfinished polygon
+        self.roi_button.setChecked(False)
+        self._clear_saved_roi_overlays()
+        self._refresh_cancel_roi_button()
+        self.metadata_label.setText(
+            f"Cleared {n} saved ROI polygon(s) and their image outlines; "
+            "plotted spectra and image data are unchanged."
+            + (" Pending ROI move was cancelled." if pending else "")
+        )
+
+    def reset_plots_and_rois(self, *_):
+        """Start a fresh comparison, without altering the current image stack.
+
+        Preserve the current file, stack, scan-axis metadata, photon energy,
+        normalization toggle, image processing, and all numerical image values.
+        Remove only analysis graphics and their associated export records.
+        """
+        has_content = bool(
+            self.saved_roi_overlays or self.roi_copy_state is not None
+            or self.polygon_mode is not None or len(self.ax_spectrum.lines) > 0
+            or len(self.ax_spectrum.collections) > 0
+            or bool(self.spectrum_records)
+        )
+        if has_content:
+            reply = QMessageBox.question(
+                self, "Reset plots and ROIs",
+                "Clear all spectrum plots and saved polygon ROIs from the current "
+                "view?\n\nThe loaded image stack, processing and scan-axis "
+                "calibration will NOT be changed.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+        self._remove_roi_selector()  # cancel in-progress draw/move safely
+        self.roi_button.setChecked(False)
+        self._clear_saved_roi_overlays()
+        self._clear_cursor_artists()
+        self.ax_spectrum.clear()
+        self.spectrum_records = []
+        self.current_spectrum_record = None
+        self.current_spectrum = None
+        self.current_color_index = 0
+        self.cursor_readout_label.setText(
+            "Cursor: move the pointer over a spectrum to read values")
+        self.ax_spectrum.set_title("Spectrum from ROI")
+        if (self.spectrum_axis_combo.currentData() == "nominal_be"
+                and self.axis_type == "stv" and self.axis_verified
+                and self.spectrum_hv_eV is not None):
+            self.ax_spectrum.set_xlabel(
+                "Nominal binding energy (eV) — hν − STV (uncalibrated)")
+            self.ax_spectrum.invert_xaxis()
+        else:
+            self.ax_spectrum.set_xlabel(self._axis_label())
+        self.ax_spectrum.set_ylabel(
+            "Intensity / individual maximum"
+            if self.normalize_spectrum_checkbox.isChecked() else "Intensity")
+        self.spectrum_canvas.draw_idle()
+        self._refresh_roi_manager()
+        self.metadata_label.setText(
+            "Plots and ROI overlays reset. Current dataset and processing are "
+            "unchanged; select a new ROI to start a fresh comparison.")
+
+    def _selected_saved_roi(self):
+        index = self.roi_manager_combo.currentData()
+        if index is None:
+            return None
+        try:
+            return self.saved_roi_overlays[int(index)]
+        except (IndexError, ValueError, TypeError):
+            return None
+
+    def replot_saved_roi(self):
+        """Re-extract a trace with the *identical* pixel mask and polygon vertices."""
+        roi = self._selected_saved_roi()
+        if roi is None or self.data is None:
+            return
+        self._remove_roi_selector()
+        self.roi_button.setChecked(False)
+        vertices = np.asarray(roi["vertices"], dtype=np.float64)
+        mask = self._polygon_mask(vertices)
+        if int(mask.sum()) != roi.get("pixels"):
+            QMessageBox.warning(self, "ROI changed", "Saved ROI geometry no longer matches the original image. Recreate it on this image.")
+            return
+        self.add_plot_checkbox.setChecked(True)
+        self.plot_mask_spectrum(mask, label="Reused ROI", roi_vertices=vertices,
+                                roi_copy_source=roi["label"],
+                                roi_translation_pixels=[0, 0])
+        self.metadata_label.setText(
+            f"Replotted {roi['label']} using the same {int(mask.sum())} pixels.")
+
+    def begin_duplicate_roi_move(self):
+        """Begin drag-to-place of an exact polygon copy, without modifying original."""
+        roi = self._selected_saved_roi()
+        if roi is None or self.data is None:
+            QMessageBox.information(self, "Duplicate ROI", "Select a completed polygon ROI first.")
+            return
+        if self.slice_type != "energy":
+            QMessageBox.warning(self, "Duplicate ROI", "Return to the normal spatial image frame first.")
+            return
+        source = np.asarray(roi["vertices"], dtype=np.float64).copy()
+        self._remove_roi_selector()
+        self.roi_button.setChecked(False)
+        if hasattr(self, "nav_toolbar"):
+            mode = str(getattr(self.nav_toolbar, "mode", "")).lower()
+            if "zoom" in mode:
+                self.nav_toolbar.zoom()
+            elif "pan" in mode:
+                self.nav_toolbar.pan()
+        self.add_plot_checkbox.setChecked(True)
+        color = self.color_cycle[self.current_color_index % len(self.color_cycle)]
+        self.roi_copy_state = {
+            "source": roi["label"], "vertices": source,
+            "candidate": source.copy(), "drag_start": None,
+            "translation": (0, 0), "color": color,
+            "pixel_count": int(roi["pixels"]),
+        }
+        self.roi_copy_artist = MplPolygon(
+            source, closed=True, fill=False, edgecolor=color,
+            linestyle="--", linewidth=2.2, alpha=0.9)
+        self.ax_image.add_patch(self.roi_copy_artist)
+        self.roi_copy_cids = [
+            self.canvas.mpl_connect("button_press_event", self._roi_copy_press),
+            self.canvas.mpl_connect("motion_notify_event", self._roi_copy_motion),
+            self.canvas.mpl_connect("button_release_event", self._roi_copy_release),
+            self.canvas.mpl_connect("key_press_event", self._roi_copy_key),
+        ]
+        self._refresh_cancel_roi_button()
+        self.metadata_label.setText(
+            "MOVE ROI COPY: drag INSIDE the dashed polygon and release at the new "
+            "position. Translation is restricted to whole pixels. "
+            "Cancel ROI move discards the preview; after release, Undo last ROI "
+            "removes the placed copy and its spectrum.")
+        self.canvas.draw_idle()
+
+    def _roi_copy_press(self, event):
+        state = self.roi_copy_state
+        if state is None or event.inaxes is not self.ax_image or event.button != 1:
+            return
+        if event.xdata is None or event.ydata is None:
+            return
+        if MplPath(state["candidate"]).contains_point((event.xdata, event.ydata), radius=0.8):
+            state["drag_start"] = (float(event.xdata), float(event.ydata))
+            state["origin"] = state["candidate"].copy()
+            state["prior_translation"] = state["translation"]
+
+    def _roi_copy_motion(self, event):
+        state = self.roi_copy_state
+        if state is None or state["drag_start"] is None or event.inaxes is not self.ax_image:
+            return
+        if event.xdata is None or event.ydata is None:
+            return
+        ox, oy = state["drag_start"]
+        dx, dy = round(event.xdata - ox), round(event.ydata - oy)
+        # Shift the PREVIOUS location, including previously completed drags if any.
+        candidate = state["origin"] + [dx, dy]
+        state["candidate"] = candidate
+        state["translation"] = (
+            state["prior_translation"][0] + dx,
+            state["prior_translation"][1] + dy,
+        )
+        if self.roi_copy_artist is not None:
+            self.roi_copy_artist.set_xy(candidate)
+            self.canvas.draw_idle()
+
+    def _roi_copy_release(self, event):
+        state = self.roi_copy_state
+        if state is None or state["drag_start"] is None:
+            return
+        if event.inaxes is not self.ax_image or event.xdata is None or event.ydata is None:
+            # Releasing outside the image must not commit an unseen selection.
+            # Revert the dashed preview to its pre-drag position; keep Cancel live.
+            state["candidate"] = state["origin"].copy()
+            state["translation"] = state["prior_translation"]
+            state["drag_start"] = None
+            if self.roi_copy_artist is not None:
+                self.roi_copy_artist.set_xy(state["candidate"])
+            self.metadata_label.setText(
+                "ROI placement not accepted: mouse released outside the image. "
+                "Drag again inside the image or click Cancel ROI move.")
+            self.canvas.draw_idle()
+            return
+        self._roi_copy_motion(event)
+        state["drag_start"] = None
+        dx, dy = state["translation"]
+        candidate = state["candidate"].copy()
+        try:
+            validated = translated_polygon_vertices(
+                state["vertices"], dx, dy, self.data.shape[1:])
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid ROI position", str(exc))
+            return   # keep the dashed preview and allow another drag
+        mask = self._polygon_mask(validated)
+        if int(mask.sum()) != state["pixel_count"]:
+            QMessageBox.warning(
+                self, "ROI pixel-count mismatch",
+                "The translated ROI did not retain the original pixel count. "
+                "Move it to another position or cancel; no spectrum was added.")
+            return
+        source, color = state["source"], state["color"]
+        self._cancel_roi_move(silent=True)
+        self.plot_mask_spectrum(
+            mask, label="Copied ROI", roi_vertices=validated, color=color,
+            roi_copy_source=source, roi_translation_pixels=[int(dx), int(dy)])
+        self.metadata_label.setText(
+            f"Copied {source}: shift dx={dx} px, dy={dy} px; "
+            f"{int(mask.sum())} pixels retained.")
+
+    def _roi_copy_key(self, event):
+        if event.key in ("escape", "esc"):
+            self._cancel_roi_move()
+
+    def _cancel_roi_move(self, *_args, silent=False):
+        """Disconnect drag handlers and discard the transient preview only."""
+        for cid in list(getattr(self, "roi_copy_cids", [])):
+            try:
+                self.canvas.mpl_disconnect(cid)
+            except Exception:
+                pass
+        self.roi_copy_cids = []
+        artist = getattr(self, "roi_copy_artist", None)
+        if artist is not None:
+            try:
+                artist.remove()
+            except (ValueError, AttributeError):
+                pass
+        self.roi_copy_artist = None
+        self.roi_copy_state = None
+        self._refresh_cancel_roi_button()
+        if not silent:
+            self.metadata_label.setText("ROI move cancelled; existing polygons and spectra were not changed.")
         self.canvas.draw_idle()
 
     def _clear_saved_roi_overlays(self):
         """Remove all persisted polygon ROI overlays from the image panel."""
+        self._cancel_roi_move(silent=True)
         for artist in list(getattr(self, "saved_roi_artists", [])):
             try:
                 artist.remove()
@@ -2220,6 +2769,7 @@ class HDF5Viewer(QMainWindow):
                 pass
         self.saved_roi_artists = []
         self.saved_roi_overlays = []
+        self._refresh_roi_manager()
         self.canvas.draw_idle()
 
     def _redraw_saved_roi_overlays(self):
@@ -2245,8 +2795,9 @@ class HDF5Viewer(QMainWindow):
             self.saved_roi_artists.append(patch)
         self.canvas.draw_idle()
 
-    def _store_saved_roi_overlay(self, vertices, color, label=None):
-        """Persist a polygon ROI overlay so it stays visible for later selections."""
+    def _store_saved_roi_overlay(self, vertices, color, label=None,
+                                 spectrum_record=None):
+        """Persist a polygon overlay linked to its exact spectrum record."""
         if vertices is None:
             return
         try:
@@ -2257,11 +2808,15 @@ class HDF5Viewer(QMainWindow):
             "vertices": vertices_list,
             "color": color,
             "label": label or "ROI",
+            "pixels": int(self._polygon_mask(vertices_list).sum()) if self.data is not None else None,
+            "spectrum_record": spectrum_record,
         })
         self._redraw_saved_roi_overlays()
+        self._refresh_roi_manager(select_last=True)
 
     def _remove_roi_selector(self):
         """Remove any rectangular or polygon ROI selector and visible ROI."""
+        self._cancel_roi_move(silent=True)
         if self.roi_selector is not None:
             try:
                 self.roi_selector.set_active(False)
@@ -2306,6 +2861,7 @@ class HDF5Viewer(QMainWindow):
         self._remove_roi_selector()
         self.polygon_mode = mode
         self.polygon_vertices = []
+        self._refresh_cancel_roi_button()
         self.pending_polygon_color = self.color_cycle[self.current_color_index % len(self.color_cycle)]
         self.metadata_label.setText(
             "POLYGON ROI: left-click successive boundary points; "
@@ -2363,7 +2919,7 @@ class HDF5Viewer(QMainWindow):
                 if mode == "spectrum":
                     self.plot_mask_spectrum(
                         mask,
-                        label="Polygon ROI",
+                        label="ROI",
                         roi_vertices=vertices,
                         color=self.pending_polygon_color,
                     )
@@ -2373,6 +2929,12 @@ class HDF5Viewer(QMainWindow):
                     )
                 elif mode == "i0":
                     self._finish_i0_normalization(mask, vertices, color=self.pending_polygon_color)
+                # Fix checkable button: a completed polygon is no longer in selection mode.
+                self.roi_button.setChecked(False)
+                self.polygon_mode = None
+                self.pending_polygon_color = None
+                self.polygon_vertices = []
+                self._refresh_cancel_roi_button()
 
         self.polygon_cid = self.canvas.mpl_connect("button_press_event", onclick)
         return True
@@ -2389,7 +2951,8 @@ class HDF5Viewer(QMainWindow):
         if not self._start_polygon_selection("spectrum"):
             self.roi_button.setChecked(False)
 
-    def plot_mask_spectrum(self, mask, label="ROI", roi_vertices=None, color=None):
+    def plot_mask_spectrum(self, mask, label="ROI", roi_vertices=None, color=None,
+                           roi_copy_source=None, roi_translation_pixels=None):
         if self.data is None:
             return
         pixels = self.data[:, mask]
@@ -2405,11 +2968,14 @@ class HDF5Viewer(QMainWindow):
             self.energy, spectrum,
             label=f"{label} {self.current_color_index}", color=color
         )
-        self._register_plotted_spectrum(
+        record = self._register_plotted_spectrum(
             line, spectrum, label=line.get_label(), roi_type="polygon",
             roi_pixels=int(mask.sum()), roi_vertices=roi_vertices)
+        record["roi_copy_source"] = roi_copy_source
+        record["roi_translation_pixels"] = roi_translation_pixels
         if roi_vertices is not None:
-            self._store_saved_roi_overlay(roi_vertices, color, label=line.get_label())
+            self._store_saved_roi_overlay(
+                roi_vertices, color, label=line.get_label(), spectrum_record=record)
         self.ax_spectrum.set_title("Spectrum from ROI")
         self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel("Intensity")
@@ -2443,16 +3009,18 @@ class HDF5Viewer(QMainWindow):
 
         if not self.add_plot_checkbox.isChecked():
             self.ax_spectrum.clear()
-        color = self.color_cycle[self.current_color_index % len(self.color_cycle)]
+            self._clear_saved_roi_overlays()
+        color = color or self.color_cycle[self.current_color_index % len(self.color_cycle)]
         self.current_color_index += 1
         (line,) = self.ax_spectrum.plot(
             self.energy, self.i0_spectrum,
             label=f"I₀ ROI {self.current_color_index}", color=color
         )
-        self._register_plotted_spectrum(
+        record = self._register_plotted_spectrum(
             line, self.i0_spectrum, label=line.get_label(), roi_type="i0_polygon",
             roi_pixels=int(mask.sum()), roi_vertices=vertices)
-        self._store_saved_roi_overlay(vertices, color, label=line.get_label())
+        self._store_saved_roi_overlay(
+            vertices, color, label=line.get_label(), spectrum_record=record)
         self.ax_spectrum.set_title("I₀ Spectrum from Background ROI")
         self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel("I₀ intensity")
@@ -2558,6 +3126,7 @@ class HDF5Viewer(QMainWindow):
 
         if not self.add_plot_checkbox.isChecked():
             self.ax_spectrum.clear()
+            self._clear_saved_roi_overlays()
 
         color = self.color_cycle[self.current_color_index % len(self.color_cycle)]
         self.current_color_index += 1
@@ -2590,6 +3159,7 @@ class HDF5Viewer(QMainWindow):
 
         if not self.add_plot_checkbox.isChecked():
             self.ax_spectrum.clear()
+            self._clear_saved_roi_overlays()
 
         color = self.color_cycle[self.current_color_index % len(self.color_cycle)]
         self.current_color_index += 1
@@ -2883,6 +3453,8 @@ class HDF5Viewer(QMainWindow):
 
             self.processing_history.append(
                 f"spatial crop: x={xmin}:{xmax}, y={ymin}:{ymax}")
+            # Stored ROI vertices use coordinates in the *previous* image.
+            self._clear_saved_roi_overlays()
             # Update the frame slider and image after cropping.
             self.energy_slider.setMaximum(self.data.shape[0] - 1)
             self.update_image()

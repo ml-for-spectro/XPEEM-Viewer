@@ -31,6 +31,32 @@ In case you find this tool useful, share the tool with colleague and acknowledge
 - Built-in processing and workflow help
 
 
+## What's new in v0.1.4
+
+This release focuses on comparing XPEEM spectra and reusing reproducible spatial regions of interest (ROIs).
+
+- **Per-spectrum maximum normalization:** toggle independent maximum normalization of displayed curves to compare spectral shapes. The original measured intensities remain unchanged and two-column exports use raw intensities by default.
+- **Color-matched interactive crosshair:** inspect the scan coordinate and measured values of all currently visible spectra at the cursor. Values use the same colors as their curves and work with the nominal binding-energy axis from v0.1.3.
+- **Source filenames in legends:** ROI and mean-spectrum legends include the source file basename (for example, `ROI 1 (xpeem_101.hdf5)`), including when traces are retained while opening another dataset.
+- **ROI Manager:** replot a previously completed polygon at the same location, or duplicate it and translate the polygon without changing its shape. Integer-pixel translations and pixel-count checks support meaningful spatial comparisons.
+- **Single-click new ROI selection:** completing a polygon resets selection state so the next ROI does not require an extra click.
+- **Cancel/undo behavior:** cancel an unfinished copy or undo the latest completed ROI together with its associated spectrum, including after releasing the mouse.
+- **Clear ROI Manager:** remove saved polygon templates and image overlays while keeping already plotted spectra.
+- **Reset Plots + ROIs:** clear the analysis plots, ROI overlays/templates and trace records to start fresh with the same loaded and processed image stack.
+
+### Scientific and data-integrity notes
+
+- Maximum normalization is a **display transformation**; exported intensity values are not automatically normalized.
+- The nominal BE display remains `BE_nominal = hν − STV`. It is not an absolute binding-energy calibration.
+- Reusing a polygon preserves its selected spatial pixels only when the translated polygon remains within the image bounds and passes pixel-count checks.
+- **Reset Plots + ROIs is not Reset to Original Data:** it does not reverse drift correction, cropping, normalization or other processing applied to the image stack.
+
+### Validation
+
+The v0.1.4 development build passed Python syntax compilation and non-GUI regression tests for plotting, crosshair readouts, ROI move/undo/reset behavior, nominal BE switching and export behavior. The updated ROI controls were also checked interactively on macOS before release preparation. Broader scientific and cross-platform validation remains ongoing.
+
+---
+
 ## What's new in v0.1.3
 
 This update adds an optional **nominal binding-energy axis** for explicitly verified XPEEM start-voltage (STV) scans.
