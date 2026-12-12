@@ -31,6 +31,41 @@ In case you find this tool useful, share the tool with colleague and acknowledge
 - Built-in processing and workflow help
 
 
+## What's new in v0.1.5
+
+This release adds display orientation controls and spatial line profiling for XPEEM image stacks, as well as a revised 0–1 normalization mode for comparing ROI spectra.
+
+### Image rotation (display only)
+
+- User-editable image rotation angle (degrees), with ±90° controls and reset.
+- The same view angle is used for all frames and the summed line-profile image.
+- The original stack data and HDF5 pixel values are **not rotated or interpolated**.
+- Polygon ROI display, ROI duplication and profile-point selection map back to native image pixels, so analysis uses original coordinates.
+- Cropping and drift-ROI selection are restricted to the unrotated view to prevent accidental coordinate mismatches.
+
+### Summed-intensity line profiles
+
+- **Summed-Intensity Line Profile** opens a separate dialog containing both the summed XPEEM image (left) and its spatial intensity profile (right).
+- Choose an inclusive frame interval, view the frame-summed image, then select points A and B on the image in the **same dialog**.
+- Extract a one-pixel-wide native-pixel line using a Bresenham path. Intensities are summed **over frames**, without averaging spatially along or across the line.
+- Compare several colored line profiles and export two-column text with source filename, native endpoints, frame range, rotation and valid-frame coverage metadata.
+- NaN/nonfinite image values are excluded from the sum and valid-frame coverage is tracked per pixel. All-invalid locations remain NaN.
+
+### Spectrum min–max normalization
+
+- The spectrum checkbox now displays each visible curve using `(I - I_min) / (I_max - I_min)`, giving a range **0 to 1** for nonconstant finite spectra.
+- Normalization is reversible, applies independently to each plotted ROI spectrum and remains compatible with nominal binding-energy display.
+- Constant-intensity curves display at zero; missing values retain their missing-data state.
+- Spectrum exports continue to preserve raw measured intensities, with optional metadata indicating the display normalization.
+
+### Validation and limitations
+
+The development build passed Python compilation and non-GUI numerical checks for coordinate transforms, summed profiles, popup selection, and spectrum normalization. The final development GUI was checked by the user on macOS before this release preparation. Scientific validation remains the responsibility of users.
+
+Display rotation does **not** create a physically rotated data cube; native pixel arrays are unchanged. The nominal BE display introduced in v0.1.3 remains uncalibrated (`BE_nominal = hν − STV`).
+
+---
+
 ## What's new in v0.1.4
 
 This release focuses on comparing XPEEM spectra and reusing reproducible spatial regions of interest (ROIs).

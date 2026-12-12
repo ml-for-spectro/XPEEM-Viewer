@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QRubberBand,
     QSpinBox,
+    QDoubleSpinBox,
     QMessageBox,
     QDialog,
     QDialogButtonBox,
@@ -39,17 +40,19 @@ from PySide6.QtCore import Qt, QPoint, QRect, QSize, QSettings
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
+from matplotlib.transforms import Affine2D
 from matplotlib.widgets import RectangleSelector
 from matplotlib.path import Path as MplPath
 from matplotlib.patches import Polygon as MplPolygon
 from scipy.ndimage import shift as ndi_shift, sobel as ndi_sobel, gaussian_filter, zoom as ndi_zoom
 from skimage.registration import phase_cross_correlation
+from skimage.draw import line as pixel_line
 from PIL import Image
 
 import numpy as np
 
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 
 AXIS_KINDS = (
@@ -162,20 +165,29 @@ def nominal_binding_energy_from_stv(stv_values, photon_energy_eV):
     return hv - stv
 
 
-def max_normalized_spectrum(values):
-    """Normalize a trace by its positive finite maximum, retaining NaN positions.
+def minmax_normalized_spectrum(values):
+    """Display a spectrum in [0, 1] using its own finite minimum and maximum.
 
-    Return (result, divisor) where divisor is None if normalization is invalid.
-    Raw data never change; zero-only/all-nonpositive traces are not normalized.
+    The return value is (display_array, (minimum, maximum)) or
+    (unchanged_array, None) when there are no finite intensity values.
+    For a constant finite spectrum the display is zero (no spectral
+    variation), rather than dividing by zero. Missing values are retained.
+    This never modifies the caller's original intensity array.
     """
     raw = np.asarray(values, dtype=np.float64)
-    finite = raw[np.isfinite(raw)]
-    if not finite.size:
+    finite_mask = np.isfinite(raw)
+    if not np.any(finite_mask):
         return raw.copy(), None
-    max_value = float(np.max(finite))
-    if max_value <= 0.0:
-        return raw.copy(), None
-    return raw / max_value, max_value
+    lo = float(np.min(raw[finite_mask]))
+    hi = float(np.max(raw[finite_mask]))
+    display = raw.copy()
+    if hi == lo:
+        display[finite_mask] = 0.0
+    else:
+        display[finite_mask] = (raw[finite_mask] - lo) / (hi - lo)
+        # Limit only floating-point roundoff; not the source data.
+        display[finite_mask] = np.clip(display[finite_mask], 0.0, 1.0)
+    return display, (lo, hi)
 
 
 def translated_polygon_vertices(vertices, dx, dy, image_shape):
@@ -220,6 +232,81 @@ def write_two_column_spectrum(path, axis, spectrum, metadata=None, include_metad
         np.savetxt(handle, np.column_stack((x, y)), fmt="%.17g", delimiter=" ")
 
 
+
+
+def rotated_view_points(points, angle_deg, shape, inverse=False):
+    """Map native pixel coordinates <-> rotated image-view coordinates.
+
+    Positive angles correspond to counterclockwise rotation on origin='lower'
+    image axes. The center is the middle of the *pixel centers*, not a corner.
+    No pixel values are interpolated or modified by this mapping.
+    """
+    coords = np.asarray(points, dtype=np.float64)
+    if coords.shape[-1] != 2 or not np.isfinite(coords).all():
+        raise ValueError("Coordinates must be finite (x, y) pairs.")
+    ny, nx = map(int, shape[-2:])
+    if ny <= 0 or nx <= 0:
+        raise ValueError("Invalid image dimensions.")
+    theta = np.deg2rad(float(angle_deg) * (-1 if inverse else 1))
+    if not np.isfinite(theta):
+        raise ValueError("Rotation angle must be finite.")
+    c, s = np.cos(theta), np.sin(theta)
+    center = np.array([(nx-1)/2.0, (ny-1)/2.0], dtype=np.float64)
+    delta = coords - center
+    return np.stack((c*delta[..., 0] - s*delta[..., 1],
+                     s*delta[..., 0] + c*delta[..., 1]), axis=-1) + center
+
+
+def sum_native_frames(data, first, last):
+    """Inclusive sum over frames, with explicit per-pixel coverage.
+
+    NaNs/infinities do not contribute. A spatial pixel without any finite frame
+    stays NaN, rather than misleadingly being displayed as zero. Each frame is
+    visited separately to avoid a large temporary rotated/float64 data cube.
+    """
+    stack = np.asarray(data)
+    if stack.ndim != 3:
+        raise ValueError("Expected an XPEEM stack with shape (frames, y, x).")
+    first, last = int(first), int(last)
+    if first < 0 or last < first or last >= stack.shape[0]:
+        raise ValueError("Invalid inclusive frame range.")
+    summed = np.zeros(stack.shape[1:], dtype=np.float64)
+    count = np.zeros(stack.shape[1:], dtype=np.int32)
+    for k in range(first, last+1):
+        frame = np.asarray(stack[k], dtype=np.float64)
+        valid = np.isfinite(frame)
+        np.add(summed, frame, out=summed, where=valid)
+        count += valid.astype(np.int32)
+    summed[count == 0] = np.nan
+    return summed, count
+
+
+def summed_line_pixel_profile(summed, start, end, frame_counts=None):
+    """Sample a one-pixel-wide Bresenham path; never average along the line.
+
+    Return projected distances along the ideal A–B segment, intensities and
+    native pixel coordinates. Bresenham pixel centers may deviate slightly
+    from the geometric line but are *never* interpolated or averaged.
+    """
+    image = np.asarray(summed)
+    if image.ndim != 2:
+        raise ValueError("Expected a 2-D summed image.")
+    x0, y0 = (int(round(float(v))) for v in start)
+    x1, y1 = (int(round(float(v))) for v in end)
+    ny, nx = image.shape
+    if not (0 <= x0 < nx and 0 <= x1 < nx and
+            0 <= y0 < ny and 0 <= y1 < ny):
+        raise ValueError("Line endpoints must lie inside the original image.")
+    rr, cc = pixel_line(y0, x0, y1, x1)
+    segment_length = float(np.hypot(x1-x0, y1-y0))
+    if segment_length:
+        distance = ((cc-x0)*(x1-x0) + (rr-y0)*(y1-y0)) / segment_length
+    else:
+        distance = np.zeros(len(cc), dtype=np.float64)
+    values = np.asarray(image[rr, cc], dtype=np.float64).copy()
+    count = (np.asarray(frame_counts[rr, cc], dtype=np.int32).copy()
+             if frame_counts is not None else None)
+    return distance, values, cc, rr, count
 
 
 class HDF5Viewer(QMainWindow):
@@ -334,6 +421,37 @@ class HDF5Viewer(QMainWindow):
         self.remove_norm_button = QPushButton("Normalize by TIFF")
         self.remove_norm_button.clicked.connect(self.remove_norm)
         image_layout.addWidget(self.remove_norm_button, 1, 0, 1, 2)
+
+        rotation_controls = QHBoxLayout()
+        rotation_controls.addWidget(QLabel("View rotation (° CCW):"))
+        self.rotation_spin = QDoubleSpinBox()
+        self.rotation_spin.setRange(-180.0, 180.0)
+        self.rotation_spin.setDecimals(2)
+        self.rotation_spin.setSingleStep(1.0)
+        self.rotation_spin.setValue(0.0)
+        self.rotation_spin.setToolTip(
+            "Rotate only the visible image and ROI outlines. Original pixel "
+            "values and HDF5 stack remain unchanged. Positive = CCW in "
+            "the displayed image. Applied to each frame and the sum preview.")
+        self.rotation_spin.valueChanged.connect(self._rotation_changed)
+        rotation_controls.addWidget(self.rotation_spin)
+        for text, delta in (("−90°", -90.0), ("+90°", 90.0)):
+            button = QPushButton(text)
+            button.clicked.connect(lambda _checked=False, d=delta:
+                                   self._nudge_rotation(d))
+            rotation_controls.addWidget(button)
+        reset_rotation_button = QPushButton("Reset angle")
+        reset_rotation_button.clicked.connect(lambda: self.rotation_spin.setValue(0.0))
+        rotation_controls.addWidget(reset_rotation_button)
+        image_layout.addLayout(rotation_controls, 2, 0, 1, 2)
+
+        self.line_profile_button = QPushButton("Summed-Intensity Line Profile")
+        self.line_profile_button.setToolTip(
+            "Sum a selected inclusive frame range, draw A–B on the rotated "
+            "image view, and sample one original pixel per spatial position. "
+            "A separate window shows and exports the profile.")
+        self.line_profile_button.clicked.connect(self.open_line_profile_dialog)
+        image_layout.addWidget(self.line_profile_button, 3, 0, 1, 2)
 
         # 3. ROI / spectroscopy
         self.spectroscopy_group = QGroupBox("ROI && Spectroscopy")
@@ -453,10 +571,11 @@ class HDF5Viewer(QMainWindow):
         )
         plot_header = QHBoxLayout()
         plot_header.addWidget(self.add_plot_checkbox)
-        self.normalize_spectrum_checkbox = QCheckBox("Normalize each to max")
+        self.normalize_spectrum_checkbox = QCheckBox("Normalize each 0–1")
         self.normalize_spectrum_checkbox.setToolTip(
-            "Display only: each spectrum is divided by its own positive maximum. "
-            "Spectral exports continue to contain RAW intensity values.")
+            "Display only: each curve uses (I − I_min)/(I_max − I_min), "
+            "so its finite minimum is 0 and maximum is 1. Constant curves "
+            "are shown at 0. Spectral exports retain RAW intensities.")
         self.normalize_spectrum_checkbox.toggled.connect(self._apply_spectrum_axis_display)
         plot_header.addWidget(self.normalize_spectrum_checkbox)
         self.crosshair_checkbox = QCheckBox("Crosshair")
@@ -619,6 +738,24 @@ class HDF5Viewer(QMainWindow):
         self.processing_history = []
         self.spectrum_export_fields = {}
         self.spectrum_hv_eV = None
+        self.view_rotation_deg = 0.0
+        self.line_profile_dialog = None
+        self.line_profile_select_cid = None
+        self.line_profile_pending_point = None
+        self.line_profile_overlays = []
+        self.line_profile_records = []
+        self.line_profile_sum = None
+        self.line_profile_counts = None
+        self.line_profile_canvas = None
+        self.line_profile_ax = None
+        self.line_profile_image_canvas = None
+        self.line_profile_image_ax = None
+        self.line_profile_image_artist = None
+        self.line_profile_pending_artist = None
+        self.line_profile_range_first = None
+        self.line_profile_range_last = None
+        self.line_profile_combo = None
+        self.line_profile_draw_button = None
         self.color_cycle = [
             "red",
             "blue",
@@ -900,9 +1037,10 @@ class HDF5Viewer(QMainWindow):
         selected normalization mode are stored in the processing metadata.</p>
 
         <h2>New in v0.1.4: spectral comparison and reusable ROIs</h2>
-        <p><b>Normalize each to max</b> scales each displayed trace by its own
-        positive finite maximum, without changing intensity arrays. Spectrum text
-        exports continue to contain RAW intensities with normalization metadata.</p>
+        <p><b>Normalize each 0–1</b> uses independent min–max normalization:
+        (I − I_min)/(I_max − I_min). Each nonconstant trace spans 0 to 1.
+        Constant traces are shown at 0. This changes only the plot; spectrum
+        text exports retain RAW intensities and include normalization metadata.</p>
         <p><b>Crosshair</b> follows the mouse on the spectrum. For each visible ROI,
         the colored readout shows the nearest acquired coordinate and value.</p>
         <p><b>Replot same ROI</b> extracts a fresh trace using exactly the stored polygon.
@@ -959,6 +1097,12 @@ class HDF5Viewer(QMainWindow):
         dialog.exec()
 
     def _reset_loaded_state(self):
+        if getattr(self, "line_profile_dialog", None) is not None:
+            self.line_profile_dialog.close()
+        self.view_rotation_deg = 0.0
+        self.rotation_spin.blockSignals(True)
+        self.rotation_spin.setValue(0.0)
+        self.rotation_spin.blockSignals(False)
         self._display_range = None
         self.drift_algorithm = None
         self.drift_details = {}
@@ -1192,15 +1336,16 @@ class HDF5Viewer(QMainWindow):
             record["x"] = shown.copy()
             record["line"].set_xdata(shown)
             if self.normalize_spectrum_checkbox.isChecked():
-                display_y, divisor = max_normalized_spectrum(record["y"])
+                display_y, extrema = minmax_normalized_spectrum(record["y"])
             else:
-                display_y, divisor = np.asarray(record["y"], dtype=np.float64).copy(), None
-            record["display_intensity_normalized"] = divisor is not None
-            record["display_normalization_divisor"] = divisor
+                display_y, extrema = np.asarray(record["y"], dtype=np.float64).copy(), None
+            record["display_intensity_normalized"] = extrema is not None
+            record["display_normalization_min"] = extrema[0] if extrema is not None else None
+            record["display_normalization_max"] = extrema[1] if extrema is not None else None
             record["line"].set_ydata(display_y)
         self.ax_spectrum.set_ylabel(
-            "Intensity / individual maximum" if self.normalize_spectrum_checkbox.isChecked()
-            else "Intensity"
+            "Min–max normalized intensity (0–1)"
+            if self.normalize_spectrum_checkbox.isChecked() else "Intensity"
         )
         self.ax_spectrum.set_xlabel(
             "Nominal binding energy (eV) — hν − STV (uncalibrated)"
@@ -1208,7 +1353,11 @@ class HDF5Viewer(QMainWindow):
         )
         if records:
             self.ax_spectrum.relim()
+            self.ax_spectrum.autoscale(enable=True, axis="y")
             self.ax_spectrum.autoscale_view()
+            if self.normalize_spectrum_checkbox.isChecked():
+                # Do not let Matplotlib's default 5% padding extend past 0–1.
+                self.ax_spectrum.set_ylim(0.0, 1.0)
         # Conventional XPS BE plots run from larger BE (left) to smaller (right).
         if bool(self.ax_spectrum.xaxis_inverted()) != bool(derived):
             self.ax_spectrum.invert_xaxis()
@@ -1771,6 +1920,13 @@ class HDF5Viewer(QMainWindow):
         if area_box.currentText() == "Full image":
             run_alignment(roi=None)
         else:
+            if abs(self.view_rotation_deg) > 1e-8:
+                QMessageBox.information(
+                    self, "Drift registration ROI and rotated view",
+                    "The drift-registration rectangle is defined in original pixel "
+                    "coordinates. Reset the view rotation to 0° before selecting "
+                    "a rectangular drift ROI. Full-image drift correction remains available.")
+                return
             # RectangleSelector and the Matplotlib toolbar both consume mouse
             # drags. Turn off Pan/Zoom before activating the drift ROI selector.
             if hasattr(self, "nav_toolbar"):
@@ -2062,7 +2218,8 @@ class HDF5Viewer(QMainWindow):
             "display_formula": None,
             "y": np.asarray(spectrum, dtype=np.float64).copy(),  # RAW; display may be normalized
             "display_intensity_normalized": False,
-            "display_normalization_divisor": None,
+            "display_normalization_min": None,
+            "display_normalization_max": None,
             "roi_copy_source": None,
             "roi_translation_pixels": None,
             "source_file": source_name,
@@ -2080,6 +2237,7 @@ class HDF5Viewer(QMainWindow):
             "roi_geometry": roi_geometry,
             "processing": ("; ".join(self.processing_history) if self.processing_history
                            else "no processing recorded in this session; input may already be processed"),
+            "view_rotation_deg_CCW_at_extraction": float(self.view_rotation_deg),
             "viewer_version": __version__,
         }
         self.spectrum_records.append(record)
@@ -2108,7 +2266,7 @@ class HDF5Viewer(QMainWindow):
         layout = QVBoxLayout(dialog)
         note = QLabel(
             "Choose the exact plotted trace to export. The intensity column is "
-            "RAW, even if Normalize each to max is checked; the first column follows the displayed x-axis choice "
+            "RAW, even if Normalize each 0–1 is checked; the first column follows the displayed x-axis choice "
             "(original STV or nominal hν − STV). "
             "Experimental conditions are optional manual entries; leave unknown values blank.")
         note.setWordWrap(True)
@@ -2218,6 +2376,7 @@ class HDF5Viewer(QMainWindow):
             "source_scan_axis_units": record["axis_units"],
             "source_scan_range": [float(record["x_raw"][0]),
                                   float(record["x_raw"][-1])],
+            "view_rotation_deg_CCW_at_extraction": record.get("view_rotation_deg_CCW_at_extraction", 0.0),
             "region_name": region_name,
             "roi_type": record["roi_type"],
             "roi_pixels": record["roi_pixels"],
@@ -2229,8 +2388,12 @@ class HDF5Viewer(QMainWindow):
             "processing": record["processing"],
             "roi_copy_source": record.get("roi_copy_source"),
             "roi_translation_pixels": record.get("roi_translation_pixels"),
-            "plot_normalized_to_max": str(bool(record.get("display_intensity_normalized"))).lower(),
-            "plot_normalization_divisor": record.get("display_normalization_divisor"),
+            "plot_normalized_minmax_0_to_1": str(bool(record.get("display_intensity_normalized"))).lower(),
+            "plot_normalization_formula": ("(I - I_min) / (I_max - I_min); "
+                                           "constant curves displayed as zero"
+                                           if record.get("display_intensity_normalized") else None),
+            "plot_normalization_min_raw": record.get("display_normalization_min"),
+            "plot_normalization_max_raw": record.get("display_normalization_max"),
             "export_intensity_is_raw": "true",
             **entries,
             "columns": f"{col_name} Intensity_RAW",
@@ -2347,6 +2510,402 @@ class HDF5Viewer(QMainWindow):
         self.cursor_readout_label.setText(" &nbsp; | &nbsp; ".join(parts))
         self.spectrum_canvas.draw_idle()
 
+    def _line_profile_disconnect_selection(self):
+        if self.line_profile_select_cid is not None:
+            try:
+                if self.line_profile_image_canvas is not None:
+                    self.line_profile_image_canvas.mpl_disconnect(
+                        self.line_profile_select_cid)
+            except Exception:
+                pass
+        self.line_profile_select_cid = None
+        self.line_profile_pending_point = None
+        marker = getattr(self, "line_profile_pending_artist", None)
+        if marker is not None:
+            try:
+                marker.remove()
+            except (ValueError, AttributeError):
+                pass
+        self.line_profile_pending_artist = None
+        if self.line_profile_image_canvas is not None:
+            self.line_profile_image_canvas.draw_idle()
+        if self.line_profile_draw_button is not None:
+            self.line_profile_draw_button.setText("Draw line A → B")
+
+    def _on_line_profile_dialog_closed(self, *_args):
+        self._line_profile_disconnect_selection()
+        self.line_profile_dialog = None
+        self.line_profile_canvas = None
+        self.line_profile_ax = None
+        self.line_profile_image_canvas = None
+        self.line_profile_image_ax = None
+        self.line_profile_image_artist = None
+        self.line_profile_combo = None
+        self.line_profile_draw_button = None
+        self.line_profile_range_first = None
+        self.line_profile_range_last = None
+        self.line_profile_overlays = []
+        self.line_profile_records = []
+        self.line_profile_sum = None
+        self.line_profile_counts = None
+        self.energy_slider.setEnabled(self.data is not None)
+        if self.data is not None:
+            self._display_range = None
+            self.update_image()
+
+    def open_line_profile_dialog(self):
+        """Non-modal separate window: sum frame interval, select native-pixel line."""
+        if self.data is None:
+            QMessageBox.information(self, "Line profile", "Load an image stack first.")
+            return
+        if self.line_profile_dialog is not None:
+            self.line_profile_dialog.raise_()
+            self.line_profile_dialog.activateWindow()
+            return
+        self._remove_roi_selector()
+        self.roi_button.setChecked(False)
+        if hasattr(self, "nav_toolbar"):
+            mode = str(getattr(self.nav_toolbar, "mode", "")).lower()
+            if "zoom" in mode:
+                self.nav_toolbar.zoom()
+            elif "pan" in mode:
+                self.nav_toolbar.pan()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("XPEEM — Summed Image + Line Profile (native pixels)")
+        dialog.resize(1220, 670)
+        dialog.setMinimumSize(820, 480)
+        layout = QVBoxLayout(dialog)
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Sum frames inclusive:"))
+        first = QSpinBox()
+        last = QSpinBox()
+        first.setRange(0, self.data.shape[0]-1)
+        last.setRange(0, self.data.shape[0]-1)
+        first.setValue(0)
+        last.setValue(self.data.shape[0]-1)
+        controls.addWidget(first)
+        controls.addWidget(QLabel("to"))
+        controls.addWidget(last)
+        prepare = QPushButton("Show summed image")
+        controls.addWidget(prepare)
+        controls.addStretch()
+        layout.addLayout(controls)
+        info = QLabel(
+            "The SUMMED image is on the LEFT in this window. Click 'Draw line "
+            "A → B' below, then click A and B on that image. The profile "
+            "appears on the RIGHT. The data are summed over frames without "
+            "spatial averaging or image resampling.")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        # Two independent canvases in the same pop-up: users no longer need to
+        # move between this dialog and the underlying XPEEM image window.
+        views = QSplitter(Qt.Horizontal, dialog)
+        views.setChildrenCollapsible(False)
+        image_panel = QWidget(dialog)
+        image_column = QVBoxLayout(image_panel)
+        image_column.setContentsMargins(2, 2, 2, 2)
+        image_canvas = FigureCanvas(Figure(figsize=(6, 5), constrained_layout=True))
+        image_ax = image_canvas.figure.add_subplot(111)
+        image_canvas.setMinimumWidth(280)
+        image_column.addWidget(QLabel("Summed XPEEM image — select A and B here"))
+        image_column.addWidget(NavigationToolbar(image_canvas, dialog))
+        image_column.addWidget(image_canvas, stretch=1)
+        views.addWidget(image_panel)
+        profile_panel = QWidget(dialog)
+        profile_column = QVBoxLayout(profile_panel)
+        profile_column.setContentsMargins(2, 2, 2, 2)
+        canvas = FigureCanvas(Figure(figsize=(6, 5), constrained_layout=True))
+        ax = canvas.figure.add_subplot(111)
+        ax.set_xlabel("Distance along native pixel path (pixels)")
+        ax.set_ylabel("Summed intensity (counts)")
+        ax.set_title("Draw A–B on the image to extract the first profile")
+        canvas.setMinimumWidth(280)
+        profile_column.addWidget(QLabel("Intensity profile (sum over selected frames)"))
+        profile_column.addWidget(NavigationToolbar(canvas, dialog))
+        profile_column.addWidget(canvas, stretch=1)
+        views.addWidget(profile_panel)
+        views.setSizes([620, 600])
+        layout.addWidget(views, stretch=1)
+        bottom = QHBoxLayout()
+        draw_button = QPushButton("Draw line A → B")
+        clear_button = QPushButton("Clear profiles")
+        combo = QComboBox()
+        export_button = QPushButton("Export selected profile")
+        close_button = QPushButton("Close")
+        bottom.addWidget(draw_button)
+        bottom.addWidget(clear_button)
+        bottom.addWidget(combo, stretch=1)
+        bottom.addWidget(export_button)
+        bottom.addWidget(close_button)
+        layout.addLayout(bottom)
+        self.line_profile_dialog = dialog
+        self.line_profile_canvas = canvas
+        self.line_profile_ax = ax
+        self.line_profile_image_canvas = image_canvas
+        self.line_profile_image_ax = image_ax
+        self.line_profile_image_artist = None
+        self.line_profile_range_first = first
+        self.line_profile_range_last = last
+        self.line_profile_combo = combo
+        self.line_profile_draw_button = draw_button
+        self.line_profile_records = []
+        self.line_profile_overlays = []
+        self.line_profile_pending_point = None
+        dialog.finished.connect(self._on_line_profile_dialog_closed)
+        prepare.clicked.connect(lambda: self._show_line_profile_sum_view(recalculate=True))
+        draw_button.clicked.connect(self._start_line_profile_selection)
+        clear_button.clicked.connect(self._clear_line_profiles)
+        export_button.clicked.connect(self._export_line_profile)
+        close_button.clicked.connect(dialog.close)
+        self.energy_slider.setEnabled(False)
+        self._show_line_profile_sum_view(recalculate=True)
+        dialog.show()
+
+    def _draw_line_profile_sum_image_in_dialog(self):
+        """Display summed native array in the popup, preserving view rotation.
+
+        Only Matplotlib artists are rotated; the numeric summed image and
+        sampled line pixels are not transformed or interpolated.
+        """
+        ax = self.line_profile_image_ax
+        canvas = self.line_profile_image_canvas
+        if ax is None or canvas is None or self.line_profile_sum is None:
+            return
+        self._line_profile_disconnect_selection()
+        ax.clear()
+        self.line_profile_image_artist = ax.imshow(
+            self.line_profile_sum, cmap="gray", origin="lower",
+            interpolation="nearest")
+        ny, nx = self.line_profile_sum.shape
+        affine = self._rotation_affine((ny, nx))
+        self.line_profile_image_artist.set_transform(affine + ax.transData)
+        corners = np.array([[-.5, -.5], [nx-.5, -.5],
+                            [nx-.5, ny-.5], [-.5, ny-.5]], dtype=float)
+        extent = affine.transform(corners)
+        ax.set_xlim(float(extent[:, 0].min()), float(extent[:, 0].max()))
+        ax.set_ylim(float(extent[:, 1].min()), float(extent[:, 1].max()))
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_xlabel("Rotated view X (pixels)" if self.view_rotation_deg else "X (pixels)")
+        ax.set_ylabel("Rotated view Y (pixels)" if self.view_rotation_deg else "Y (pixels)")
+        first, last = self.line_profile_current_range
+        ax.set_title(f"Sum frames {first}–{last} | view {self.view_rotation_deg:+.2f}°")
+        # Preserve numeric provenance but make dense image frames easier to view.
+        valid = np.asarray(self.line_profile_sum)
+        valid = valid[np.isfinite(valid)]
+        if valid.size:
+            lo, hi = np.percentile(valid, [1, 99])
+            if hi > lo:
+                self.line_profile_image_artist.set_clim(lo, hi)
+        canvas.draw_idle()
+
+    def _show_line_profile_sum_view(self, recalculate=True):
+        if self.data is None or self.line_profile_dialog is None:
+            return
+        if recalculate or self.line_profile_sum is None:
+            first = self.line_profile_range_first.value()
+            last = self.line_profile_range_last.value()
+            if last < first:
+                QMessageBox.warning(self, "Invalid frame range",
+                                    "The last summed frame must be >= the first.")
+                return
+            try:
+                summed, counts = sum_native_frames(self.data, first, last)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Line profile", str(exc))
+                return
+            self.line_profile_sum = summed
+            self.line_profile_counts = counts
+            self.line_profile_current_range = (first, last)
+        self.slice_type = "profile_sum"
+        self._draw_line_profile_sum_image_in_dialog()
+        self.ax_image.clear()
+        self._display_range = None
+        self._show_stack_image(self.line_profile_sum)
+        self._redraw_saved_roi_overlays()
+        self._redraw_line_profile_overlays()
+        first, last = self.line_profile_current_range
+        self.ax_image.set_title(
+            f"Sum of frames {first}–{last} ({last-first+1} frames) | "
+            f"view {self.view_rotation_deg:+.2f}°")
+        self.metadata_label.setText(
+            "Line profile: use the LEFT summed-image panel in the popup to "
+            "select A and B; the RIGHT panel shows the spatial profile. "
+            "Original pixels are used regardless of the displayed rotation.")
+        self.canvas.draw_idle()
+
+    def _start_line_profile_selection(self):
+        if self.line_profile_dialog is None or self.line_profile_sum is None:
+            return
+        # Ensure selection corresponds to the currently selected range.
+        first, last = self.line_profile_current_range
+        if (self.line_profile_range_first.value(),
+                self.line_profile_range_last.value()) != (first, last):
+            self._show_line_profile_sum_view(recalculate=True)
+            if self.line_profile_sum is None:
+                return
+        self._line_profile_disconnect_selection()
+        self.line_profile_select_cid = self.line_profile_image_canvas.mpl_connect(
+            "button_press_event", self._line_profile_click)
+        self.line_profile_draw_button.setText("Click A, then B on LEFT image…")
+        self.metadata_label.setText(
+            "Line profile: click point A, then point B on the LEFT image "
+            "inside the popup. Press Draw line again to restart.")
+
+    def _line_profile_click(self, event):
+        if event.button != 1 or event.inaxes is not self.line_profile_image_ax:
+            return
+        if event.xdata is None or event.ydata is None or self.data is None:
+            return
+        native = self._rotation_affine().inverted().transform(
+            [float(event.xdata), float(event.ydata)])
+        ny, nx = self.data.shape[1:]
+        if not (np.all(np.isfinite(native)) and
+                -.5 <= native[0] <= nx-.5 and -.5 <= native[1] <= ny-.5):
+            return
+        x, y = (int(round(v)) for v in native)
+        ny, nx = self.data.shape[1:]
+        x = max(0, min(nx-1, x))
+        y = max(0, min(ny-1, y))
+        if self.line_profile_pending_point is None:
+            self.line_profile_pending_point = (x, y)
+            if getattr(self, "line_profile_pending_artist", None) is not None:
+                self.line_profile_pending_artist.remove()
+            (self.line_profile_pending_artist,) = self.line_profile_image_ax.plot(
+                [x], [y], marker="x", color="yellow", markersize=9,
+                markeredgewidth=2, linestyle="None",
+                transform=self._rotation_affine() + self.line_profile_image_ax.transData)
+            self.line_profile_image_canvas.draw_idle()
+            self.line_profile_draw_button.setText("Point A set — click B on LEFT image…")
+            return
+        start = self.line_profile_pending_point
+        end = (x, y)
+        self._line_profile_disconnect_selection()
+        try:
+            dist, values, cc, rr, counts = summed_line_pixel_profile(
+                self.line_profile_sum, start, end, self.line_profile_counts)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Line profile", str(exc))
+            return
+        color = self.color_cycle[len(self.line_profile_records) % len(self.color_cycle)]
+        first, last = self.line_profile_current_range
+        label = (f"Line {len(self.line_profile_records)+1} "
+                 f"({Path(getattr(self, 'filename', 'XPEEM')).name}; "
+                 f"frames {first}–{last})")
+        line_artist, = self.line_profile_ax.plot(dist, values, "-o", markersize=2,
+                                                   label=label, color=color)
+        self.line_profile_ax.set_title("Summed-intensity line profiles")
+        self.line_profile_ax.legend(fontsize="small")
+        self.line_profile_canvas.draw_idle()
+        record = {
+            "x": dist, "y": values, "coords_x": cc, "coords_y": rr,
+            "valid_frame_count": counts, "first": first, "last": last,
+            "start": start, "end": end, "color": color, "label": label,
+            "rotation_deg": float(self.view_rotation_deg),
+            "line_artist": line_artist,
+        }
+        self.line_profile_records.append(record)
+        self.line_profile_combo.addItem(label, len(self.line_profile_records)-1)
+        self.line_profile_combo.setCurrentIndex(len(self.line_profile_records)-1)
+        self.line_profile_overlays.append(record)
+        self._redraw_line_profile_overlays()
+        incomplete = int(np.sum((counts < last-first+1) if counts is not None
+                                else ~np.isfinite(values)))
+        self.metadata_label.setText(
+            f"{label}: {len(values)} native path pixels; frames {first}–{last}. "
+            f"{incomplete} positions have incomplete/invalid frame coverage.")
+
+    def _redraw_line_profile_overlays(self):
+        if not getattr(self, "line_profile_overlays", None):
+            return
+        for record in self.line_profile_overlays:
+            xs = np.asarray(record["coords_x"], dtype=float)
+            ys = np.asarray(record["coords_y"], dtype=float)
+            for ax, canvas, key in (
+                (self.ax_image, self.canvas, "image_artist"),
+                (self.line_profile_image_ax, self.line_profile_image_canvas,
+                 "dialog_image_artist"),
+            ):
+                if ax is None or canvas is None:
+                    continue
+                artist = record.get(key)
+                if artist is not None:
+                    try:
+                        artist.remove()
+                    except (ValueError, AttributeError, NotImplementedError):
+                        pass
+                artist, = ax.plot(
+                    xs, ys, color=record["color"],
+                    linewidth=1.5, marker="o", markersize=5,
+                    markevery=[0, len(xs)-1],
+                    transform=self._rotation_affine() + ax.transData)
+                record[key] = artist
+                canvas.draw_idle()
+
+    def _clear_line_profiles(self):
+        self._line_profile_disconnect_selection()
+        for record in self.line_profile_overlays:
+            for key in ("image_artist", "dialog_image_artist"):
+                artist = record.get(key)
+                if artist is not None:
+                    try:
+                        artist.remove()
+                    except Exception:
+                        pass
+        self.line_profile_overlays = []
+        self.line_profile_records = []
+        self.line_profile_combo.clear()
+        self.line_profile_ax.clear()
+        self.line_profile_ax.set_xlabel("Distance along native pixel path (pixels)")
+        self.line_profile_ax.set_ylabel("Summed intensity (counts)")
+        self.line_profile_canvas.draw_idle()
+        self.canvas.draw_idle()
+        if self.line_profile_image_canvas is not None:
+            self.line_profile_image_canvas.draw_idle()
+
+    def _export_line_profile(self):
+        index = self.line_profile_combo.currentData()
+        if index is None:
+            QMessageBox.information(self, "Line profile", "Draw at least one profile first.")
+            return
+        record = self.line_profile_records[int(index)]
+        filename = Path(getattr(self, "filename", "xpeem") or "xpeem").stem
+        suggested = os.path.join(self.last_directory,
+                                 f"{filename}_line_{int(index)+1}.txt")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Summed-Intensity Line Profile", suggested,
+            "Space-separated text (*.txt);;All files (*)")
+        if not path:
+            return
+        counts = record["valid_frame_count"]
+        metadata = {
+            "source_file": getattr(self, "filename", "unknown"),
+            "source_image_dataset": getattr(self, "image_hdf5_path", "unknown"),
+            "profile": record["label"],
+            "line_start_xy_native_pixels": list(record["start"]),
+            "line_end_xy_native_pixels": list(record["end"]),
+            "first_frame_inclusive": record["first"],
+            "last_frame_inclusive": record["last"],
+            "number_of_frames_requested": record["last"]-record["first"]+1,
+            "display_rotation_deg_CCW_at_selection": record["rotation_deg"],
+            "profile_width_pixels": 1,
+            "sampling": "native one-pixel Bresenham path, no spatial averaging",
+            "summation": "finite values across frames; all-invalid = NaN",
+            "minimum_valid_frames_along_line": (int(np.min(counts)) if counts is not None else None),
+            "maximum_valid_frames_along_line": (int(np.max(counts)) if counts is not None else None),
+            "x_column": "projected distance along A-B (native pixels)",
+            "y_column": "summed intensity (original units)",
+        }
+        try:
+            write_two_column_spectrum(
+                path, record["x"], record["y"], metadata=metadata,
+                include_metadata=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "Profile export failed", str(exc))
+            return
+        self.last_directory = os.path.dirname(path)
+        self.settings.setValue("last_directory", self.last_directory)
+        self.metadata_label.setText(f"Exported {record['label']} to {path}")
+
     def _display_mode_changed(self, *_):
         self._display_range = None
         self._apply_display()
@@ -2381,9 +2940,75 @@ class HDF5Viewer(QMainWindow):
         artist.set_clim(center - half, center + half)
         self.canvas.draw_idle()
 
-    def _show_stack_image(self, array):
-        self._display_artist = self.ax_image.imshow(array, cmap="gray", origin="lower")
+    def _rotation_affine(self, shape=None):
+        """Affine mapping native image coordinates to rotated view coordinates."""
+        if shape is None:
+            if self.data is None:
+                return Affine2D()
+            shape = self.data.shape[1:]
+        ny, nx = map(int, shape[-2:])
+        return Affine2D().rotate_deg_around(
+            (nx - 1) / 2.0, (ny - 1) / 2.0, self.view_rotation_deg)
+
+    def _image_overlay_transform(self):
+        """Matplotlib artist transform from *native* pixel vertices to screen."""
+        return self._rotation_affine() + self.ax_image.transData
+
+    def _image_event_native_coords(self, event):
+        """Convert a mouse event on the rotated image to native pixel positions."""
+        if (event.inaxes is not self.ax_image or
+                event.xdata is None or event.ydata is None or self.data is None):
+            return None
+        x, y = self._rotation_affine().inverted().transform(
+            (float(event.xdata), float(event.ydata)))
+        ny, nx = self.data.shape[1:]
+        if not (np.isfinite(x) and np.isfinite(y) and
+                -.5 <= x <= nx-.5 and -.5 <= y <= ny-.5):
+            return None
+        return float(x), float(y)
+
+    def _apply_image_view_transform(self, image_artist):
+        """Rotate only the image artist and define full-view axes, not data."""
+        array = np.asarray(image_artist.get_array())
+        ny, nx = array.shape[:2]
+        affine = self._rotation_affine((ny, nx))
+        image_artist.set_transform(affine + self.ax_image.transData)
+        corners = np.array([[-.5, -.5], [nx-.5, -.5],
+                            [nx-.5, ny-.5], [-.5, ny-.5]], dtype=float)
+        displayed = affine.transform(corners)
+        self.ax_image.set_xlim(float(displayed[:, 0].min()),
+                               float(displayed[:, 0].max()))
+        self.ax_image.set_ylim(float(displayed[:, 1].min()),
+                               float(displayed[:, 1].max()))
+        self.ax_image.set_aspect("equal", adjustable="box")
+        self.ax_image.set_xlabel("Rotated view X (pixels)" if self.view_rotation_deg
+                                 else "X (pixels)")
+        self.ax_image.set_ylabel("Rotated view Y (pixels)" if self.view_rotation_deg
+                                 else "Y (pixels)")
+
+    def _show_stack_image(self, array, **kwargs):
+        self._display_artist = self.ax_image.imshow(
+            array, cmap="gray", origin="lower", **kwargs)
+        self._apply_image_view_transform(self._display_artist)
         self._apply_display()
+
+    def _nudge_rotation(self, delta):
+        angle = ((self.rotation_spin.value() + delta + 180) % 360) - 180
+        self.rotation_spin.setValue(float(angle))
+
+    def _rotation_changed(self, angle):
+        self.view_rotation_deg = float(angle)
+        if self.data is None:
+            return
+        self._remove_roi_selector()  # cancel an unfinished gesture, retain saved ROIs
+        self.roi_button.setChecked(False)
+        if self.line_profile_dialog is not None:
+            self._show_line_profile_sum_view(recalculate=False)
+        else:
+            self.update_image()
+        self.metadata_label.setText(
+            f"View rotation: {angle:+.2f}° CCW. Underlying stack and ROI pixel "
+            "coordinates are unchanged; raster data are not interpolated.")
 
     def update_image(self):
         idx = self.energy_slider.value()
@@ -2395,12 +3020,12 @@ class HDF5Viewer(QMainWindow):
             self._show_stack_image(self.data[idx, :, :])
             self._redraw_saved_roi_overlays()
             if self.axis_verified and self.axis_type != "frame":
-                self.ax_image.set_title(
-                    f"Frame #{idx} — {self._axis_label()}: {self.energy[idx]:.6g}")
+                title = f"Frame #{idx} — {self._axis_label()}: {self.energy[idx]:.6g}"
             elif not self.axis_verified:
-                self.ax_image.set_title(f"Frame #{idx} — scan value {self.energy[idx]:.6g} (unverified)")
+                title = f"Frame #{idx} — scan value {self.energy[idx]:.6g} (unverified)"
             else:
-                self.ax_image.set_title(f"Frame #{idx}")
+                title = f"Frame #{idx}"
+            self.ax_image.set_title(title + f" | view {self.view_rotation_deg:+.2f}°")
             self.canvas.draw()
 
     def _clear_polygon_roi(self):
@@ -2581,7 +3206,7 @@ class HDF5Viewer(QMainWindow):
         else:
             self.ax_spectrum.set_xlabel(self._axis_label())
         self.ax_spectrum.set_ylabel(
-            "Intensity / individual maximum"
+            "Min–max normalized intensity (0–1)"
             if self.normalize_spectrum_checkbox.isChecked() else "Intensity")
         self.spectrum_canvas.draw_idle()
         self._refresh_roi_manager()
@@ -2646,6 +3271,7 @@ class HDF5Viewer(QMainWindow):
         self.roi_copy_artist = MplPolygon(
             source, closed=True, fill=False, edgecolor=color,
             linestyle="--", linewidth=2.2, alpha=0.9)
+        self.roi_copy_artist.set_transform(self._image_overlay_transform())
         self.ax_image.add_patch(self.roi_copy_artist)
         self.roi_copy_cids = [
             self.canvas.mpl_connect("button_press_event", self._roi_copy_press),
@@ -2665,10 +3291,11 @@ class HDF5Viewer(QMainWindow):
         state = self.roi_copy_state
         if state is None or event.inaxes is not self.ax_image or event.button != 1:
             return
-        if event.xdata is None or event.ydata is None:
+        native = self._image_event_native_coords(event)
+        if native is None:
             return
-        if MplPath(state["candidate"]).contains_point((event.xdata, event.ydata), radius=0.8):
-            state["drag_start"] = (float(event.xdata), float(event.ydata))
+        if MplPath(state["candidate"]).contains_point(native, radius=0.8):
+            state["drag_start"] = native
             state["origin"] = state["candidate"].copy()
             state["prior_translation"] = state["translation"]
 
@@ -2676,10 +3303,11 @@ class HDF5Viewer(QMainWindow):
         state = self.roi_copy_state
         if state is None or state["drag_start"] is None or event.inaxes is not self.ax_image:
             return
-        if event.xdata is None or event.ydata is None:
+        native = self._image_event_native_coords(event)
+        if native is None:
             return
         ox, oy = state["drag_start"]
-        dx, dy = round(event.xdata - ox), round(event.ydata - oy)
+        dx, dy = round(native[0] - ox), round(native[1] - oy)
         # Shift the PREVIOUS location, including previously completed drags if any.
         candidate = state["origin"] + [dx, dy]
         state["candidate"] = candidate
@@ -2695,7 +3323,7 @@ class HDF5Viewer(QMainWindow):
         state = self.roi_copy_state
         if state is None or state["drag_start"] is None:
             return
-        if event.inaxes is not self.ax_image or event.xdata is None or event.ydata is None:
+        if self._image_event_native_coords(event) is None:
             # Releasing outside the image must not commit an unseen selection.
             # Revert the dashed preview to its pre-drag position; keep Cancel live.
             state["candidate"] = state["origin"].copy()
@@ -2791,6 +3419,7 @@ class HDF5Viewer(QMainWindow):
                 edgecolor=overlay.get("color", "red"),
                 linewidth=2.0,
             )
+            patch.set_transform(self._image_overlay_transform())
             self.ax_image.add_patch(patch)
             self.saved_roi_artists.append(patch)
         self.canvas.draw_idle()
@@ -2871,10 +3500,11 @@ class HDF5Viewer(QMainWindow):
         def onclick(event):
             if event.inaxes is not self.ax_image or event.button != 1:
                 return
-            if event.xdata is None or event.ydata is None:
+            native = self._image_event_native_coords(event)
+            if native is None:
                 return
 
-            self.polygon_vertices.append((float(event.xdata), float(event.ydata)))
+            self.polygon_vertices.append(native)
 
             # Draw/update the open polygon while points are being added.
             if self.polygon_line is not None:
@@ -2886,7 +3516,8 @@ class HDF5Viewer(QMainWindow):
             ys = [p[1] for p in self.polygon_vertices]
             (self.polygon_line,) = self.ax_image.plot(
                 xs, ys, "-o", linewidth=1.5, markersize=4,
-                color=self.pending_polygon_color or "red"
+                color=self.pending_polygon_color or "red",
+                transform=self._image_overlay_transform()
             )
             self.canvas.draw_idle()
 
@@ -3079,6 +3710,13 @@ class HDF5Viewer(QMainWindow):
         )
 
     def enable_crop_mode(self):
+        if abs(self.view_rotation_deg) > 1e-8:
+            QMessageBox.information(
+                self, "Crop ROI and rotated view",
+                "To avoid cropping the wrong raw pixels, reset the display rotation "
+                "to 0° before using the rectangular Crop ROI tool. Polygon "
+                "spectroscopy and line profiles work with rotated views.")
+            return
         self.crop_mode = True
         self.metadata_label.setText("Draw a rectangle to crop the datacube.")
 
@@ -3300,6 +3938,8 @@ class HDF5Viewer(QMainWindow):
 
                 xpeem = entry.create_group("xpeem")
                 xpeem.attrs["NX_class"] = "NXdata"
+                xpeem.attrs["display_rotation_degrees_CCW"] = float(self.view_rotation_deg)
+                xpeem.attrs["display_rotation_only_not_applied_to_data"] = True
                 xpeem.attrs["signal"] = "data"
                 xpeem.attrs["axes"] = np.array([axis_name.encode(), b"sample_y", b"sample_x"])
                 xpeem.attrs["axis_is_energy"] = is_energy  # Legacy interoperability.
@@ -3533,8 +4173,10 @@ class HDF5Viewer(QMainWindow):
 
         # Display the result before asking where to save it.
         self.ax_image.clear()
-        self.ax_image.imshow(summed_image, cmap="gray", origin="lower")
-        self.ax_image.set_title(f"Sum of {stack.shape[0]} images")
+        self._show_stack_image(summed_image)
+        self._redraw_saved_roi_overlays()
+        self.ax_image.set_title(
+            f"Sum of {stack.shape[0]} frames | view {self.view_rotation_deg:+.2f}°")
         self.canvas.draw_idle()
 
         self.metadata_label.setText(
