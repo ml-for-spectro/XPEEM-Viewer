@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: >-
+  If you use XPEEM Viewer for scientific work, please cite this software
+  and acknowledge the relevant synchrotron facility and beamline as applicable.
+type: software
+title: XPEEM Viewer
+authors:
+  - family-names: Swaraj
+    given-names: Sufal
+    affiliation: Synchrotron SOLEIL, HERMES Beamline
+repository-code: https://github.com/ml-for-spectro/XPEEM-Viewer
+url: https://github.com/ml-for-spectro/XPEEM-Viewer
+license: BSD-3-Clause
+abstract: >-
+  A scientist-directed, AI-assisted Python application for visualizing,
+  processing and analyzing X-ray PhotoEmission Electron Microscopy (XPEEM)
+  data, developed for practical use at the HERMES beamline of Synchrotron SOLEIL.

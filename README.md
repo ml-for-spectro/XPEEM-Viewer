@@ -29,7 +29,22 @@ In case you find this tool useful, share the tool with colleague and acknowledge
 - Align circular-left (CL) and circular-right (CR) polarisation images
 - Calculate and visualise XMCD contrast
 - Built-in processing and workflow help
+- About dialog identifying scientific development, AI-assisted implementation and open-source licensing
 
+
+## What's new in v0.1.6
+
+Version 0.1.6 improves the interface and makes scientific-development attribution visible to beamline users. It retains the scientific and data-processing functionality of v0.1.5.
+
+- **About XPEEM Viewer:** a dialog in the Application panel and Help menu identifies **Sufal Swaraj** (HERMES, Synchrotron SOLEIL) for the *concept, scientific development and project coordination* of XPEEM Viewer. The dialog transparently describes scientist-directed, AI-assisted coding and experimental testing.
+- **More legible navigation:** bold section headings with clearer borders for File & Export, XMCD, Image Processing & Registration, ROI & Spectroscopy, and Application.
+- **Improved acquisition information:** bold file name, scan-axis status and top-left processing/status information.
+- **Visible attribution:** a discreet credit at the bottom of the controls panel.
+- **Citable software:** `CITATION.cff` provides author, affiliation, project URL and license metadata for GitHub's **Cite this repository** control.
+
+The changes are limited to GUI initialization, the new About dialog and documentation. No existing scientific or numerical processing methods were modified. The macOS development build was tested by the project lead; scientific results should continue to be independently verified.
+
+---
 
 ## What's new in v0.1.5
 
@@ -352,6 +367,7 @@ The software has been developed around practical XPEEM data-processing requireme
     XPEEM-Viewer/
     |
     |-- README.md
+    |-- CITATION.cff
     |-- INSTALLATION.md
     |-- requirements.txt
     |-- xpeem_viewer.py
@@ -385,9 +401,9 @@ Please avoid uploading unpublished or confidential experimental datasets to publ
 
 ## Citation
 
-A formal citation for XPEEM Viewer will be added as the software develops.
+The repository includes [`CITATION.cff`](CITATION.cff), which powers GitHub's **Cite this repository** menu and provides citation formats for publications and reports.
 
-If you use the software for scientific work, please acknowledge XPEEM Viewer and the relevant experimental facility/instrument according to the applicable facility guidelines.
+The listed author represents the **scientific concept, development and project coordination**; implementation used scientist-directed, AI-assisted coding. Cite the software version you used, and acknowledge the relevant synchrotron facility and beamline according to facility guidelines. A DOI may be added when a permanent software archive is established.
 
 ---
 
@@ -397,8 +413,11 @@ XPEEM Viewer is distributed under the BSD 3-Clause License.
 See [LICENSE](LICENSE) for the complete license terms.
 ---
 
-## Author
+## Scientific concept and development
 
 **Sufal Swaraj**  
-Synchrotron SOLEIL  
-HERMES Beamline
+HERMES Beamline, Synchrotron SOLEIL, France
+
+**Role:** Concept, scientific development and project coordination.
+
+**Implementation:** Scientist-directed, AI-assisted coding, iteratively tested against experimental XPEEM requirements and datasets.

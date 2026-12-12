@@ -52,7 +52,7 @@ from PIL import Image
 import numpy as np
 
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 
 
 AXIS_KINDS = (
@@ -359,6 +359,10 @@ class HDF5Viewer(QMainWindow):
         self.metadata_label.setWordWrap(True)
         self.metadata_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.metadata_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        # Top-left acquisition / processing status should be easy to spot.
+        status_font = self.metadata_label.font()
+        status_font.setBold(True)
+        self.metadata_label.setFont(status_font)
         self.image_label = QLabel(self)
         self.controls_column.addWidget(self.metadata_label)
 
@@ -537,6 +541,16 @@ class HDF5Viewer(QMainWindow):
         self.help_button.clicked.connect(self.show_processing_help)
         application_layout.addWidget(self.help_button)
 
+        self.about_button = QPushButton("About XPEEM Viewer")
+        self.about_button.clicked.connect(self.show_about_xpeem_viewer)
+        application_layout.addWidget(self.about_button)
+
+        # Provide an ordinary Help menu as well as a visible sidebar button.
+        # On macOS Qt normally presents the menu in the system menu bar.
+        help_menu = self.menuBar().addMenu("&Help")
+        help_menu.addAction("Processing Help", self.show_processing_help)
+        help_menu.addAction("About XPEEM Viewer", self.show_about_xpeem_viewer)
+
         self.exit_button = QPushButton("Exit")
         self.exit_button.clicked.connect(self.close)
         application_layout.addWidget(self.exit_button)
@@ -548,18 +562,45 @@ class HDF5Viewer(QMainWindow):
         self.controls_layout.addWidget(self.image_group)
         self.controls_layout.addWidget(self.spectroscopy_group)
         self.controls_layout.addWidget(self.application_group)
+        # Only the group titles become bolder; internal buttons retain their
+        # standard Qt styling and weights. Visible borders aid section scanning.
+        for group in (
+            self.file_group, self.xmcd_group, self.image_group,
+            self.spectroscopy_group, self.application_group,
+        ):
+            group.setStyleSheet(
+                "QGroupBox { font-weight: 700; border: 1px solid palette(mid); "
+                "border-radius: 5px; margin-top: 1.2em; padding-top: 3px; }"
+                "QGroupBox::title { subcontrol-origin: margin; left: 9px; "
+                "padding: 0 5px; }"
+            )
         self.controls_column.addLayout(self.controls_layout)
         self.controls_column.addStretch(1)
+        self.credit_label = QLabel(
+            "Scientific development: Sufal Swaraj\n"
+            "HERMES · Synchrotron SOLEIL"
+        )
+        self.credit_label.setObjectName("XPEEMDevelopmentCredit")
+        self.credit_label.setWordWrap(True)
+        self.credit_label.setAlignment(Qt.AlignCenter)
+        self.credit_label.setStyleSheet("font-size: 10px; color: palette(mid);")
+        self.controls_column.addWidget(self.credit_label)
 
         # File identification remains visible as part of the left column.
         self.file_label = QLabel("File: None")
         self.file_label.setWordWrap(True)
         self.file_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.file_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        file_font = self.file_label.font()
+        file_font.setBold(True)
+        self.file_label.setFont(file_font)
         self.controls_column.insertWidget(1, self.file_label)
         self.axis_status_label = QLabel("Scan axis: no file loaded")
         self.axis_status_label.setWordWrap(True)
         self.axis_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        axis_font = self.axis_status_label.font()
+        axis_font.setBold(True)
+        self.axis_status_label.setFont(axis_font)
         self.controls_column.insertWidget(2, self.axis_status_label)
 
         # The right-hand plot area is not in the scroll view.
@@ -889,6 +930,73 @@ class HDF5Viewer(QMainWindow):
             axis_is_energy = False
 
         return data, energy, data_path, axis_path, axis_is_energy
+
+    def show_about_xpeem_viewer(self):
+        """Show transparent scientific attribution without claiming sole code authorship."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("About XPEEM Viewer")
+        dialog.setMinimumWidth(475)
+        dialog.setModal(True)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(12)
+
+        heading = QLabel("XPEEM Viewer")
+        heading.setAlignment(Qt.AlignCenter)
+        heading_font = heading.font()
+        heading_font.setPointSize(max(heading_font.pointSize() + 6, 16))
+        heading_font.setBold(True)
+        heading.setFont(heading_font)
+        layout.addWidget(heading)
+
+        version_label = QLabel(f"Version {__version__}")
+        version_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(version_label)
+
+        description = QLabel(
+            "An open-source workbench for visualization, processing and "
+            "analysis of X-ray PhotoEmission Electron Microscopy (XPEEM) data."
+        )
+        description.setWordWrap(True)
+        description.setAlignment(Qt.AlignCenter)
+        layout.addWidget(description)
+
+        attribution = QLabel(
+            "<b>Concept, scientific development and project coordination</b><br>"
+            "<b>Sufal Swaraj</b><br>"
+            "HERMES Beamline · Synchrotron SOLEIL, France"
+        )
+        attribution.setTextFormat(Qt.RichText)
+        attribution.setWordWrap(True)
+        attribution.setAlignment(Qt.AlignCenter)
+        layout.addWidget(attribution)
+
+        process_label = QLabel(
+            "Developed through scientist-directed, AI-assisted coding and "
+            "iterative testing with experimental XPEEM datasets. "
+            "Designed as a practical, accessible tool for beamline users."
+        )
+        process_label.setWordWrap(True)
+        process_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(process_label)
+
+        link = QLabel(
+            '<a href="https://github.com/ml-for-spectro/XPEEM-Viewer">'
+            'GitHub repository and source code</a>'
+        )
+        link.setTextFormat(Qt.RichText)
+        link.setOpenExternalLinks(True)
+        link.setAlignment(Qt.AlignCenter)
+        layout.addWidget(link)
+
+        license_label = QLabel("BSD 3-Clause License · © 2026 Sufal Swaraj")
+        license_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(license_label)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def show_processing_help(self):
         """Show practical processing guidance for the main XPEEM workflows."""
